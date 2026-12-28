@@ -1,0 +1,6 @@
+{
+  "name": "BartaDrop",
+  "description": "Fast, clean, real-time temporary email service with instant one-click address generation, live SSE inbox updates, custom usernames, and safe email viewing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
