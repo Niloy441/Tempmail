@@ -31,6 +31,7 @@ import {AdminPanel} from './components/AdminPanel.tsx';
 import {AuthModal} from './components/AuthModal.tsx';
 import {ConnectionsModal} from './components/ConnectionsModal.tsx';
 import {CustomAddressModal} from './components/CustomAddressModal.tsx';
+import {GetInboxPage} from './components/GetInboxPage.tsx';
 import {Header} from './components/Header.tsx';
 import {InfoSection} from './components/InfoSection.tsx';
 import {MessageList} from './components/MessageList.tsx';
@@ -100,18 +101,38 @@ async function copyToClipboardSafe(value: string): Promise<boolean> {
 }
 
 export default function App() {
-  const isAdminRoute =
-    typeof window !== 'undefined' &&
-    (window.location.pathname === '/niloy' || window.location.pathname === '/niloy/');
+  const [pathname, setPathname] = useState(() =>
+    typeof window !== 'undefined' ? window.location.pathname : '/',
+  );
+
+  useEffect(() => {
+    const onPopState = () => setPathname(window.location.pathname);
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigate = useCallback((nextPath: string) => {
+    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+      window.history.pushState({}, '', nextPath);
+    }
+    setPathname(nextPath);
+  }, []);
+
+  const isAdminRoute = pathname === '/niloy' || pathname === '/niloy/';
+  const isGetInboxRoute = pathname === '/get-inbox' || pathname === '/get-inbox/';
 
   if (isAdminRoute) {
     return <AdminPanel />;
   }
 
-  return <MainInboxApp />;
+  if (isGetInboxRoute) {
+    return <GetInboxPage onBack={() => navigate('/')} />;
+  }
+
+  return <MainInboxApp onOpenGetInbox={() => navigate('/get-inbox')} />;
 }
 
-function MainInboxApp() {
+function MainInboxApp({onOpenGetInbox}: {onOpenGetInbox: () => void}) {
   const [domains, setDomains] = useState<DomainOption[]>(FALLBACK_DOMAINS);
   const [googleDomainNotice, setGoogleDomainNotice] = useState('');
   const [apiKeyProvider, setApiKeyProvider] = useState<string | null>(null);
@@ -827,6 +848,7 @@ function MainInboxApp() {
           setCustomModalOpen(true);
         }}
         onOpenConnections={() => openConnectionsTab('cloudflare')}
+        onOpenGetInbox={onOpenGetInbox}
         onOpenActivation={() => {
           void refreshActivation(userToken);
           setActivationModalOpen(true);

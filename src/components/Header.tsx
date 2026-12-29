@@ -1,4 +1,4 @@
-import {KeyRound, LogIn, LogOut, Plus, User, UserPlus} from 'lucide-react';
+import {KeyRound, LogIn, LogOut, MailCheck, Plus, User, UserPlus} from 'lucide-react';
 import type {AuthUser} from '../types.ts';
 
 interface HeaderProps {
@@ -12,6 +12,7 @@ interface HeaderProps {
   onNewInbox: () => void;
   onOpenCustom: () => void;
   onOpenConnections: () => void;
+  onOpenGetInbox: () => void;
   onOpenActivation: () => void;
   onOpenAuth: (mode: 'login' | 'signup') => void;
   onLogout: () => void;
@@ -28,6 +29,7 @@ export function Header({
   onNewInbox,
   onOpenCustom,
   onOpenConnections,
+  onOpenGetInbox,
   onOpenActivation,
   onOpenAuth,
   onLogout,
@@ -70,6 +72,14 @@ export function Header({
               সংযোগ
             </button>
           )}
+          <button
+            type="button"
+            onClick={onOpenGetInbox}
+            className="inline-flex items-center gap-1 transition-colors hover:text-blue-700 hover:underline underline-offset-4 whitespace-nowrap shrink-0 dark:hover:text-blue-400"
+          >
+            <MailCheck className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Get Inbox</span>
+          </button>
           {showActivationKey && (
             <button
               type="button"
@@ -87,6 +97,15 @@ export function Header({
         </nav>
 
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenGetInbox}
+            title="Get Inbox"
+            aria-label="Get Inbox"
+            className="inline-flex md:hidden h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 transition-colors hover:bg-slate-50 shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+          >
+            <MailCheck className="h-4 w-4" aria-hidden="true" />
+          </button>
           {showActivationKey && (
             <button
               type="button"

@@ -6,8 +6,12 @@ import type {
   AuthUser,
   CloudflareAutoSetupResult,
   CloudflareSubdomain,
+  CloudflareVaultConfig,
+  DirectInboxMessage,
+  DirectInboxMode,
   DomainOption,
   EmailDetail,
+  HostEnvSyncResult,
   InboxSessionInfo,
   InboxSnapshot,
   ServerStreamEvent,
@@ -892,6 +896,119 @@ export async function adminClearInboxSessions(adminToken: string): Promise<void>
     headers: {'X-Admin-Token': adminToken, Accept: 'application/json'},
   });
   if (!res.ok) throw new Error(await parseError(res));
+}
+
+export async function fetchDirectInbox(payload: {
+  mode: DirectInboxMode;
+  email: string;
+  refreshToken?: string;
+  clientId?: string;
+  clientSecret?: string;
+  password?: string;
+  host?: string;
+  port?: number;
+}): Promise<{
+  ok: boolean;
+  email: string;
+  modeUsed: DirectInboxMode;
+  count: number;
+  latestCode: string | null;
+  messages: DirectInboxMessage[];
+}> {
+  const res = await fetch('/api/get-inbox/fetch', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', Accept: 'application/json'},
+    body: JSON.stringify(payload),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    email?: string;
+    modeUsed?: DirectInboxMode;
+    count?: number;
+    latestCode?: string | null;
+    messages?: DirectInboxMessage[];
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || `সার্ভার ত্রুটি (${res.status})`);
+  }
+  return {
+    ok: Boolean(data.ok),
+    email: data.email ?? payload.email,
+    modeUsed: data.modeUsed ?? payload.mode,
+    count: data.count ?? 0,
+    latestCode: data.latestCode ?? null,
+    messages: Array.isArray(data.messages) ? data.messages : [],
+  };
+}
+
+export async function adminFetchCloudflareConfig(
+  adminToken: string,
+): Promise<CloudflareVaultConfig> {
+  const res = await fetch('/api/admin/cloudflare/config', {
+    headers: {'X-Admin-Token': adminToken, Accept: 'application/json'},
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return (await res.json()) as CloudflareVaultConfig;
+}
+
+export async function adminSaveCloudflareConfig(
+  adminToken: string,
+  payload: {apiToken: string; accountId?: string},
+): Promise<{
+  ok: boolean;
+  configured: boolean;
+  source: 'env' | 'vault' | 'none';
+  maskedToken: string;
+  accountId: string;
+  zones: string[];
+  hostSync: HostEnvSyncResult;
+  webhookUrl: string;
+}> {
+  const res = await fetch('/api/admin/cloudflare/config', {
+    method: 'POST',
+    headers: {
+      'X-Admin-Token': adminToken,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return (await res.json()) as {
+    ok: boolean;
+    configured: boolean;
+    source: 'env' | 'vault' | 'none';
+    maskedToken: string;
+    accountId: string;
+    zones: string[];
+    hostSync: HostEnvSyncResult;
+    webhookUrl: string;
+  };
+}
+
+export async function adminDeleteCloudflareConfig(adminToken: string): Promise<void> {
+  const res = await fetch('/api/admin/cloudflare/config', {
+    method: 'DELETE',
+    headers: {'X-Admin-Token': adminToken, Accept: 'application/json'},
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+}
+
+export async function adminExportCloudflareEnv(adminToken: string): Promise<{
+  filename: string;
+  content: string;
+  configured: boolean;
+}> {
+  const res = await fetch('/api/admin/cloudflare/env-export', {
+    headers: {'X-Admin-Token': adminToken, Accept: 'application/json'},
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return (await res.json()) as {
+    filename: string;
+    content: string;
+    configured: boolean;
+  };
 }
 
 interface StreamHandlers {

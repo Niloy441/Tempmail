@@ -396,6 +396,25 @@ export function decryptSecret(payload: string): string {
   }
 }
 
+export function getEncryptedSetting(key: string): string {
+  const raw = getSetting(key, '');
+  if (!raw) return '';
+  return decryptSecret(raw);
+}
+
+export function setEncryptedSetting(key: string, plainValue: string): void {
+  const trimmed = plainValue.trim();
+  if (!trimmed) {
+    setSetting(key, '');
+    return;
+  }
+  setSetting(key, encryptSecret(trimmed));
+}
+
+export function deleteSetting(key: string): void {
+  db.prepare('DELETE FROM settings WHERE key = ?').run(key);
+}
+
 // -----------------------------------------------------------------------------
 // Users & persistent user sessions helpers
 // -----------------------------------------------------------------------------

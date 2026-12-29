@@ -22,13 +22,17 @@ import {
   adminClearInboxSessions,
   adminCreateActivationKeys,
   adminDeleteActivationKey,
+  adminDeleteCloudflareConfig,
   adminDeleteDomain,
   adminDeleteOutlookAccount,
   adminDeleteSubdomain,
   adminDeleteUser,
+  adminExportCloudflareEnv,
+  adminFetchCloudflareConfig,
   adminPurgeExpiredOrAllMessages,
   adminResetUserSessions,
   adminRotateDomainSecret,
+  adminSaveCloudflareConfig,
   adminSetActivationKeyStatus,
   adminSetUserDisabled,
   adminToggleDomain,
@@ -47,6 +51,7 @@ import type {
   AdminStatus,
   AppFeatures,
   CloudflareAutoSetupResult,
+  CloudflareVaultConfig,
 } from '../types.ts';
 import {formatValidityRemaining} from './ActivationKeyModal.tsx';
 import {
@@ -207,6 +212,11 @@ export function AdminPanel() {
   const [domainCfAccountId, setDomainCfAccountId] = useState('');
   const [domainAutoSetup, setDomainAutoSetup] = useState<CloudflareAutoSetupResult | null>(null);
 
+  const [cfVault, setCfVault] = useState<CloudflareVaultConfig | null>(null);
+  const [vaultTokenInput, setVaultTokenInput] = useState('');
+  const [vaultAccountIdInput, setVaultAccountIdInput] = useState('');
+  const [vaultBusy, setVaultBusy] = useState(false);
+
   const [outlookBulkText, setOutlookBulkText] = useState('');
   const [outlookVisibility, setOutlookVisibility] = useState<OutlookVisibility>('all');
   const [outlookAssignedIds, setOutlookAssignedIds] = useState<string[]>([]);
@@ -256,8 +266,12 @@ export function AdminPanel() {
   }, []);
 
   const loadOverview = useCallback(async (tok: string) => {
-    const data = await fetchAdminOverview(tok);
+    const [data, vault] = await Promise.all([
+      fetchAdminOverview(tok),
+      adminFetchCloudflareConfig(tok).catch(() => null),
+    ]);
     setOverview(data);
+    if (vault) setCfVault(vault);
     setMaxDomainsInput(String(data.settings.maxDomainsPerUser));
     setMaxSubdomainsInput(String(data.settings.maxSubdomainsPerUser ?? 0));
     setSubdomainTtlInput(String(data.settings.subdomainTtlMinutes ?? 60));
@@ -582,6 +596,72 @@ export function AdminPanel() {
       showError(err instanceof Error ? err.message : 'ডোমেন যোগ করা যায়নি।');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleSaveCloudflareVault = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminToken) return;
+    if (!vaultTokenInput.trim()) {
+      showError('Cloudflare API Token দিন।');
+      return;
+    }
+    setVaultBusy(true);
+    try {
+      const saved = await adminSaveCloudflareConfig(adminToken, {
+        apiToken: vaultTokenInput.trim(),
+        accountId: vaultAccountIdInput.trim() || undefined,
+      });
+      setVaultTokenInput('');
+      setVaultAccountIdInput('');
+      const refreshed = await adminFetchCloudflareConfig(adminToken).catch(() => null);
+      if (refreshed) setCfVault(refreshed);
+      showNotice(saved.hostSync.detail || 'Cloudflare Token স্বয়ংক্রিয়ভাবে সংরক্ষিত হয়েছে।');
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'Cloudflare Token সংরক্ষণ করা যায়নি।');
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleDeleteCloudflareVault = async () => {
+    if (!adminToken) return;
+    setVaultBusy(true);
+    try {
+      await adminDeleteCloudflareConfig(adminToken);
+      const refreshed = await adminFetchCloudflareConfig(adminToken).catch(() => null);
+      if (refreshed) setCfVault(refreshed);
+      showNotice('সংরক্ষিত Cloudflare Token মুছে ফেলা হয়েছে।');
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'টোকেন মুছে ফেলা যায়নি।');
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleExportCloudflareEnv = async (mode: 'copy' | 'download') => {
+    if (!adminToken) return;
+    try {
+      const res = await adminExportCloudflareEnv(adminToken);
+      if (!res.configured) {
+        showError('আগে একটি Cloudflare Token সেভ করুন।');
+        return;
+      }
+      if (mode === 'copy') {
+        await navigator.clipboard?.writeText(res.content);
+        showNotice('.env ভ্যারিয়েবল ক্লিপবোর্ডে কপি হয়েছে (Render/Railway-এ সরাসরি পেস্ট করুন)।');
+      } else {
+        const blob = new Blob([res.content], {type: 'text/plain;charset=utf-8'});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = res.filename || '.env.cloudflare';
+        a.click();
+        URL.revokeObjectURL(url);
+        showNotice(`${res.filename} ডাউনলোড হয়েছে।`);
+      }
+    } catch (err) {
+      showError(err instanceof Error ? err.message : '.env এক্সপোর্ট করা যায়নি।');
     }
   };
 
@@ -1838,6 +1918,105 @@ export function AdminPanel() {
 
         {tab === 'domains' && (
           <div className="mt-6 space-y-6">
+            {/* Automatic Cloudflare Token Vault & Render/Railway Env Sync */}
+            <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Cloudflare অটো-ভল্ট ও Render / Railway Auto-Env সিঙ্ক
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    টোকেন একবার দিলেই AES-256 এনক্রিপ্টেড ভল্টে সেভ হয়ে সব ডোমেনে অটোমেটিক কাজ করবে। Render/Railway Host API Key সেট থাকলে সরাসরি প্ল্যাটফর্মের Env-এ অটো-সিঙ্ক হবে।
+                  </p>
+                </div>
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ${
+                    cfVault?.configured
+                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                  }`}
+                >
+                  {cfVault?.configured
+                    ? cfVault.source === 'env'
+                      ? 'Env Active'
+                      : 'Vault Active'
+                    : 'সেট করা হয়নি'}
+                </span>
+              </div>
+
+              {cfVault?.configured && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs dark:border-emerald-900/60 dark:bg-emerald-950/30">
+                  <div className="space-y-0.5">
+                    <p className="font-mono-addr font-semibold text-emerald-900 dark:text-emerald-200">
+                      Token: {cfVault.maskedToken}
+                      {cfVault.accountId ? ` · Account: ${cfVault.accountId}` : ''}
+                    </p>
+                    <p className="text-[11px] text-emerald-800 dark:text-emerald-300">
+                      {cfVault.zones.length > 0
+                        ? `শনাক্তকৃত জোন: ${cfVault.zones.join(', ')}`
+                        : 'স্বয়ংক্রিয় ডোমেন সেটআপের জন্য প্রস্তুত'}
+                      {cfVault.autoSyncSupported
+                        ? ` · Auto-Sync: ${cfVault.hostPlatform.toUpperCase()}`
+                        : ' · Host API Key পেলে Render/Railway-এ অটো-সিঙ্ক হবে'}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleExportCloudflareEnv('copy')}
+                      className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-white px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300"
+                    >
+                      <Copy className="h-3 w-3" /> .env কপি
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleExportCloudflareEnv('download')}
+                      className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-white px-2.5 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300"
+                    >
+                      .env ডাউনলোড
+                    </button>
+                    {cfVault.source === 'vault' && (
+                      <button
+                        type="button"
+                        disabled={vaultBusy}
+                        onClick={() => void handleDeleteCloudflareVault()}
+                        className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-900/60 dark:bg-slate-900 dark:text-red-400"
+                      >
+                        <Trash2 className="h-3 w-3" /> মুছুন
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <form onSubmit={handleSaveCloudflareVault} className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-[1fr_220px_auto]">
+                <input
+                  type="password"
+                  required
+                  autoComplete="off"
+                  value={vaultTokenInput}
+                  onChange={(e) => setVaultTokenInput(e.target.value)}
+                  placeholder="Cloudflare API Token (একবার দিন, সব অটোমেটিক হবে)"
+                  className="font-mono-addr h-10 rounded-lg border border-slate-300 bg-white px-3.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+                <input
+                  type="text"
+                  autoComplete="off"
+                  value={vaultAccountIdInput}
+                  onChange={(e) => setVaultAccountIdInput(e.target.value)}
+                  placeholder="Account ID (অটো-ডিটেক্ট হবে)"
+                  className="font-mono-addr h-10 rounded-lg border border-slate-300 bg-white px-3.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+                <button
+                  type="submit"
+                  disabled={vaultBusy}
+                  className="inline-flex h-10 items-center justify-center rounded-lg bg-slate-900 px-4 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60 dark:bg-blue-600 dark:hover:bg-blue-500"
+                >
+                  {vaultBusy ? 'সংরক্ষণ হচ্ছে...' : 'অটো সেভ ও সিঙ্ক'}
+                </button>
+              </form>
+            </div>
+
             <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -1887,7 +2066,7 @@ export function AdminPanel() {
                         autoComplete="off"
                         value={domainCfToken}
                         onChange={(e) => setDomainCfToken(e.target.value)}
-                        placeholder="Cloudflare API Token (সংরক্ষিত হবে না)"
+                        placeholder="Cloudflare API Token (অটো-ভল্ট ও Env-এ সেভ হবে)"
                         className="font-mono-addr h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
                       />
                       <input
@@ -1899,7 +2078,7 @@ export function AdminPanel() {
                         className="font-mono-addr h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
                       />
                       <p className="text-[11px] text-slate-500 sm:col-span-2">
-                        API Token দিলে Zone শনাক্ত, Email Routing/MX, Worker ডিপ্লয় ও Catch-All রুল স্বয়ংক্রিয়ভাবে সেট হবে।
+                        ওপরের ভল্টে টোকেন সেভ থাকলে এখানে খালি রাখলেও স্বয়ংক্রিয়ভাবে সবকিছু সেটআপ হবে। নতুন টোকেন দিলে তা এনক্রিপ্টেড ভল্টে সেভ ও Render/Railway-এ অটো-সিঙ্ক হবে।
                       </p>
                     </div>
                   )}

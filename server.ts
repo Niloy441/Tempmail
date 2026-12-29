@@ -11,14 +11,19 @@ import {simpleParser} from 'mailparser';
 import {
   EMAIL_BASIC_RE,
   UUID_RE,
+  fetchInboxDirect,
   generateOutlookAliasTag,
   toPublicOutlookAccount,
   verifyAndSyncOutlookAccount,
+  type DirectInboxMode,
   type OutlookAccount,
 } from './outlook.ts';
 import {
   autoProvisionCloudflareDomain,
   buildCloudflareWorkerCode,
+  detectHostPlatform,
+  syncEnvToHostPlatform,
+  verifyCloudflareToken,
 } from './cloudflareApi.ts';
 import {
   toPublicGmailAccount,
@@ -61,8 +66,10 @@ import {
   findUserById,
   findUserBySessionToken,
   findUserByUsername,
+  deleteSetting,
   getBooleanSetting,
   getDisabledPublicDomains,
+  getEncryptedSetting,
   getIntSetting,
   getLatestRedemptionForClient,
   getLatestRedemptionForUser,
@@ -92,6 +99,7 @@ import {
   setActivationKeyStatus,
   setCustomDomainEnabled,
   setDisabledPublicDomains,
+  setEncryptedSetting,
   setOutlookAssignedUsers,
   setOutlookVisibility,
   setSetting,
@@ -227,6 +235,68 @@ function getAppFeatures() {
     requireActivationGlobally: getBooleanSetting('require_activation_globally', false),
     maintenanceMode: getBooleanSetting('maintenance_mode', false),
   };
+}
+
+function maskSecretValue(secret: string): string {
+  const s = secret.trim();
+  if (!s) return '';
+  if (s.length <= 8) return '••••••••';
+  return `${s.slice(0, 4)}••••${s.slice(-4)}`;
+}
+
+function resolveCloudflareConfig(): {
+  apiToken: string;
+  accountId: string;
+  webhookSecret: string;
+  source: 'env' | 'vault' | 'none';
+  maskedToken: string;
+} {
+  const envToken = (process.env.CLOUDFLARE_API_TOKEN ?? '').trim();
+  const vaultToken = getEncryptedSetting('cf_api_token_enc');
+  const apiToken = envToken || vaultToken;
+  const envAccountId = (process.env.CLOUDFLARE_ACCOUNT_ID ?? '').trim();
+  const vaultAccountId = getSetting('cf_account_id', '').trim();
+  const accountId = envAccountId || vaultAccountId;
+  const envWebhookSecret = (process.env.CLOUDFLARE_WEBHOOK_SECRET ?? '').trim();
+  const vaultWebhookSecret = getEncryptedSetting('cf_webhook_secret_enc');
+  const webhookSecret = envWebhookSecret || vaultWebhookSecret;
+  const source: 'env' | 'vault' | 'none' = envToken ? 'env' : vaultToken ? 'vault' : 'none';
+  return {
+    apiToken,
+    accountId,
+    webhookSecret,
+    source,
+    maskedToken: maskSecretValue(apiToken),
+  };
+}
+
+async function persistCloudflareCredentials(
+  apiToken: string,
+  accountId: string,
+  webhookSecret: string,
+) {
+  const cleanToken = apiToken.trim();
+  const cleanAccountId = accountId.trim();
+  const cleanSecret = webhookSecret.trim() || crypto.randomBytes(24).toString('hex');
+
+  setEncryptedSetting('cf_api_token_enc', cleanToken);
+  if (cleanAccountId) {
+    setSetting('cf_account_id', cleanAccountId);
+  }
+  setEncryptedSetting('cf_webhook_secret_enc', cleanSecret);
+
+  const varsToSync: Record<string, string> = {
+    CLOUDFLARE_API_TOKEN: cleanToken,
+    CLOUDFLARE_WEBHOOK_SECRET: cleanSecret,
+  };
+  if (cleanAccountId) {
+    varsToSync.CLOUDFLARE_ACCOUNT_ID = cleanAccountId;
+  }
+
+  const syncResult = await syncEnvToHostPlatform(varsToSync);
+  setSetting('cf_last_sync_platform', syncResult.platform);
+  setSetting('cf_last_sync_at', String(Date.now()));
+  return syncResult;
 }
 
 const USERNAME_PATTERN = /^[a-z0-9][a-z0-9._-]{2,31}$/i;
@@ -3242,6 +3312,79 @@ async function startServer(): Promise<void> {
     });
   });
 
+  // MailGen-style direct inbox fetcher for serial bulk reading (never stores or logs credentials)
+  app.post('/api/get-inbox/fetch', async (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`getinbox:${ip}`, 90, 60_000)) {
+      res.status(429).json({error: 'অনেক দ্রুত অনুরোধ পাঠানো হয়েছে। কয়েক সেকেন্ড পর আবার চেষ্টা করুন।'});
+      return;
+    }
+    const rawMode = typeof req.body?.mode === 'string' ? req.body.mode.trim() : 'graph';
+    const mode: DirectInboxMode =
+      rawMode === 'oauth2_imap' || rawMode === 'roundcube' ? rawMode : 'graph';
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const refreshToken = typeof req.body?.refreshToken === 'string' ? req.body.refreshToken.trim() : '';
+    const clientId = typeof req.body?.clientId === 'string' ? req.body.clientId.trim() : '';
+    const clientSecret = typeof req.body?.clientSecret === 'string' ? req.body.clientSecret.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const host = typeof req.body?.host === 'string' ? req.body.host.trim() : '';
+    const rawPort = Number(req.body?.port);
+    const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : undefined;
+
+    if (!EMAIL_BASIC_RE.test(email)) {
+      res.status(400).json({error: 'সঠিক ইমেইল ঠিকানা দিন।'});
+      return;
+    }
+
+    try {
+      const result = await fetchInboxDirect(
+        {
+          mode,
+          email,
+          refreshToken,
+          clientId,
+          clientSecret: clientSecret || undefined,
+          password,
+          host: host || undefined,
+          port,
+        },
+        {
+          sanitizeEmailBody,
+          htmlToPlainText,
+          extractVerificationCodes,
+          buildEmlContent,
+        },
+      );
+      const messages = result.messages.map((m) => ({
+        id: m.id,
+        from: m.from,
+        subject: m.subject,
+        excerpt: m.excerpt,
+        date: m.date,
+        timestamp: m.timestamp,
+        read: m.read,
+        recipient: m.recipient,
+        hasAttachments: m.hasAttachments,
+        contentType: m.contentType,
+        sanitizedHtml: m.sanitizedHtml,
+        plainText: m.plainText,
+        detectedCodes: m.detectedCodes,
+      }));
+      res.json({
+        ok: true,
+        email,
+        modeUsed: result.modeUsed,
+        count: messages.length,
+        latestCode: messages.find((m) => m.detectedCodes.length > 0)?.detectedCodes[0] ?? null,
+        messages,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'ইনবক্স পড়া যায়নি।',
+      });
+    }
+  });
+
   // Sync visible Outlook accounts into an existing session (called after login/logout)
   app.post('/api/outlook/sync-viewer', requireInboxSession, (req: AuthedRequest, res) => {
     const session = req.inboxSession!;
@@ -3337,15 +3480,19 @@ async function startServer(): Promise<void> {
       });
     }
 
-    // Optional one-shot real Cloudflare API auto-setup (never stores or logs cfApiToken)
+    const resolvedCf = resolveCloudflareConfig();
+    const effectiveCfToken = cfApiToken || resolvedCf.apiToken;
+    const effectiveCfAccountId = cfAccountId || resolvedCf.accountId;
+
+    // Optional real Cloudflare API auto-setup (never logs tokens; uses saved vault token automatically if available)
     let autoSetup = null;
-    if (cfApiToken) {
+    if (effectiveCfToken) {
       const canProvision = !alreadyRegistered || (userCtx && domainRow.owner_user_id === userCtx.user.id);
       if (canProvision) {
         autoSetup = await autoProvisionCloudflareDomain({
           domain: domainRow.domain,
-          apiToken: cfApiToken,
-          accountId: cfAccountId || undefined,
+          apiToken: effectiveCfToken,
+          accountId: effectiveCfAccountId || undefined,
           webhookUrl,
           webhookSecret: domainRow.webhook_secret,
         });
@@ -4298,10 +4445,13 @@ async function startServer(): Promise<void> {
       res.status(409).json({error: 'এই ডোমেনটি ইতিমধ্যেই যুক্ত আছে।'});
       return;
     }
-    const cfApiToken =
+    const cfApiTokenInput =
       typeof req.body?.cfApiToken === 'string' ? req.body.cfApiToken.trim() : '';
-    const cfAccountId =
+    const cfAccountIdInput =
       typeof req.body?.cfAccountId === 'string' ? req.body.cfAccountId.trim() : '';
+    const resolvedCf = resolveCloudflareConfig();
+    const cfApiToken = cfApiTokenInput || resolvedCf.apiToken;
+    const cfAccountId = cfAccountIdInput || resolvedCf.accountId;
     const webhookUrl = getWebhookUrl(req);
     const created = createCustomDomain({
       domain: rawDomain,
@@ -4311,6 +4461,7 @@ async function startServer(): Promise<void> {
     });
 
     let autoSetup = null;
+    let hostSync = null;
     if (cfApiToken) {
       autoSetup = await autoProvisionCloudflareDomain({
         domain: created.domain,
@@ -4324,6 +4475,14 @@ async function startServer(): Promise<void> {
         cfWorkerName: autoSetup.workerName,
         cfAutoStatus: autoSetup.ok ? 'auto_connected' : 'partial',
       });
+      // Automatically persist newly supplied admin token in encrypted vault & sync to Render/Railway
+      if (cfApiTokenInput && (autoSetup.zoneId || autoSetup.ok)) {
+        hostSync = await persistCloudflareCredentials(
+          cfApiTokenInput,
+          autoSetup.accountId || cfAccountIdInput || '',
+          created.webhook_secret,
+        );
+      }
     }
 
     res.status(201).json({
@@ -4340,6 +4499,90 @@ async function startServer(): Promise<void> {
         createdAt: created.created_at,
       },
       autoSetup,
+      hostSync,
+    });
+  });
+
+  // Admin Cloudflare Auto-Vault & Render/Railway Environment Sync endpoints
+  app.get('/api/admin/cloudflare/config', requireAdmin, (req, res) => {
+    const cfg = resolveCloudflareConfig();
+    const hostPlatform = detectHostPlatform();
+    const savedZonesRaw = getSetting('cf_detected_zones', '');
+    const zones = savedZonesRaw ? savedZonesRaw.split(',').filter(Boolean) : [];
+    res.json({
+      configured: Boolean(cfg.apiToken),
+      source: cfg.source,
+      maskedToken: cfg.maskedToken,
+      accountId: cfg.accountId,
+      webhookSecretConfigured: Boolean(cfg.webhookSecret),
+      hostPlatform,
+      autoSyncSupported: hostPlatform !== 'none',
+      zones,
+      webhookUrl: getWebhookUrl(req),
+      lastSyncedTo: getSetting('cf_last_sync_platform', ''),
+      lastSyncedAt: Number(getSetting('cf_last_sync_at', '0')) || 0,
+    });
+  });
+
+  app.post('/api/admin/cloudflare/config', requireAdmin, async (req, res) => {
+    const apiToken = typeof req.body?.apiToken === 'string' ? req.body.apiToken.trim() : '';
+    const accountIdInput = typeof req.body?.accountId === 'string' ? req.body.accountId.trim() : '';
+    if (!apiToken || apiToken.length < 20) {
+      res.status(400).json({error: 'সঠিক Cloudflare API Token দিন।'});
+      return;
+    }
+
+    const check = await verifyCloudflareToken(apiToken, accountIdInput || undefined);
+    if (!check.ok) {
+      res.status(400).json({error: check.error || 'Cloudflare API Token যাচাই ব্যর্থ হয়েছে।'});
+      return;
+    }
+
+    const effectiveAccountId = accountIdInput || check.accountId || '';
+    const webhookSecret =
+      resolveCloudflareConfig().webhookSecret || crypto.randomBytes(24).toString('hex');
+    setSetting('cf_detected_zones', check.zones.join(','));
+
+    const hostSync = await persistCloudflareCredentials(
+      apiToken,
+      effectiveAccountId,
+      webhookSecret,
+    );
+
+    const cfg = resolveCloudflareConfig();
+    res.json({
+      ok: true,
+      configured: true,
+      source: cfg.source,
+      maskedToken: cfg.maskedToken,
+      accountId: effectiveAccountId,
+      zones: check.zones,
+      hostSync,
+      webhookUrl: getWebhookUrl(req),
+    });
+  });
+
+  app.delete('/api/admin/cloudflare/config', requireAdmin, (_req, res) => {
+    deleteSetting('cf_api_token_enc');
+    deleteSetting('cf_account_id');
+    deleteSetting('cf_webhook_secret_enc');
+    deleteSetting('cf_detected_zones');
+    deleteSetting('cf_last_sync_platform');
+    deleteSetting('cf_last_sync_at');
+    res.json({ok: true});
+  });
+
+  app.get('/api/admin/cloudflare/env-export', requireAdmin, (_req, res) => {
+    const cfg = resolveCloudflareConfig();
+    const lines = [
+      `CLOUDFLARE_API_TOKEN=${cfg.apiToken}`,
+      `CLOUDFLARE_ACCOUNT_ID=${cfg.accountId}`,
+      `CLOUDFLARE_WEBHOOK_SECRET=${cfg.webhookSecret}`,
+    ];
+    res.json({
+      filename: '.env.cloudflare',
+      content: lines.join('\n') + '\n',
+      configured: Boolean(cfg.apiToken),
     });
   });
 

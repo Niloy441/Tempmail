@@ -330,3 +330,196 @@ export async function autoProvisionCloudflareDomain(params: {
         : 'ডোমেন যুক্ত হয়েছে, তবে কিছু অটো-সেটআপ ধাপে Cloudflare টোকেন পারমিশন (Zone Read, DNS/Email Routing Edit, Workers Scripts Edit) লাগবে।',
   };
 }
+
+export interface CloudflareTokenCheckResult {
+  ok: boolean;
+  accountId: string | null;
+  zones: string[];
+  error?: string;
+}
+
+/**
+ * Verifies a Cloudflare API Token against api.cloudflare.com and auto-detects Account ID & available zones.
+ */
+export async function verifyCloudflareToken(
+  apiToken: string,
+  preferredAccountId?: string,
+): Promise<CloudflareTokenCheckResult> {
+  const token = apiToken.trim();
+  if (!token || token.length < 20 || /[\r\n\0]/.test(token)) {
+    return {ok: false, accountId: null, zones: [], error: 'সঠিক Cloudflare API Token দিন।'};
+  }
+  try {
+    const resp = await cfRequest<Array<{id: string; name: string; account?: {id: string}}>>(
+      '/zones?per_page=20',
+      token,
+    );
+    if (!resp.success || !Array.isArray(resp.result)) {
+      const msg = resp.errors?.[0]?.message || 'Cloudflare API Token যাচাই করা যায়নি।';
+      return {ok: false, accountId: null, zones: [], error: msg};
+    }
+    const zones = resp.result.map((z) => z.name).filter(Boolean);
+    const detectedAccountId =
+      preferredAccountId?.trim() ||
+      resp.result.find((z) => z.account?.id)?.account?.id ||
+      null;
+    return {ok: true, accountId: detectedAccountId, zones};
+  } catch (err) {
+    return {
+      ok: false,
+      accountId: null,
+      zones: [],
+      error: err instanceof Error ? err.message : 'Cloudflare API যাচাই ব্যর্থ হয়েছে।',
+    };
+  }
+}
+
+export interface HostEnvSyncResult {
+  platform: 'render' | 'railway' | 'vault';
+  synced: boolean;
+  detail: string;
+}
+
+export function detectHostPlatform(): 'render' | 'railway' | 'none' {
+  if (process.env.RENDER_API_KEY?.trim() && process.env.RENDER_SERVICE_ID?.trim()) {
+    return 'render';
+  }
+  if (
+    process.env.RAILWAY_API_TOKEN?.trim() &&
+    process.env.RAILWAY_SERVICE_ID?.trim() &&
+    process.env.RAILWAY_ENVIRONMENT_ID?.trim()
+  ) {
+    return 'railway';
+  }
+  return 'none';
+}
+
+/**
+ * Automatically pushes Cloudflare secrets to Render or Railway environment variables
+ * when the host platform API credentials are present in process.env.
+ * Never logs secret values or writes plaintext .env files to disk.
+ */
+export async function syncEnvToHostPlatform(
+  vars: Record<string, string>,
+): Promise<HostEnvSyncResult> {
+  const entries = Object.entries(vars).filter(
+    ([k, v]) => /^[A-Z0-9_]+$/.test(k) && typeof v === 'string' && v.length > 0 && !/[\r\n\0]/.test(v),
+  );
+  if (entries.length === 0) {
+    return {platform: 'vault', synced: false, detail: 'সিঙ্ক করার মতো ভ্যারিয়েবল নেই।'};
+  }
+
+  // Render API automatic env-var sync
+  const renderKey = process.env.RENDER_API_KEY?.trim();
+  const renderServiceId = process.env.RENDER_SERVICE_ID?.trim();
+  if (renderKey && renderServiceId) {
+    try {
+      const baseUrl = `https://api.render.com/v1/services/${encodeURIComponent(renderServiceId)}/env-vars`;
+      const existingRes = await fetch(baseUrl, {
+        headers: {Authorization: `Bearer ${renderKey}`, Accept: 'application/json'},
+        signal: AbortSignal.timeout(12000),
+      });
+      const existingMap = new Map<string, string>();
+      if (existingRes.ok) {
+        const list = (await existingRes.json()) as Array<{envVar?: {key?: string; value?: string}}>;
+        if (Array.isArray(list)) {
+          for (const item of list) {
+            if (item?.envVar?.key && typeof item.envVar.value === 'string') {
+              existingMap.set(item.envVar.key, item.envVar.value);
+            }
+          }
+        }
+      }
+      for (const [k, v] of entries) {
+        existingMap.set(k, v);
+      }
+      const payload = Array.from(existingMap.entries()).map(([key, value]) => ({key, value}));
+      const putRes = await fetch(baseUrl, {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${renderKey}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (putRes.ok) {
+        return {
+          platform: 'render',
+          synced: true,
+          detail: 'Render-এর Environment Variables-এ স্বয়ংক্রিয়ভাবে সেভ হয়েছে।',
+        };
+      }
+      return {
+        platform: 'render',
+        synced: false,
+        detail: `Render Env সিঙ্ক ব্যর্থ হয়েছে (HTTP ${putRes.status}); এনক্রিপ্টেড ভল্টে সংরক্ষিত আছে।`,
+      };
+    } catch {
+      return {
+        platform: 'render',
+        synced: false,
+        detail: 'Render API-এ সংযোগ করা যায়নি; এনক্রিপ্টেড ভল্টে সংরক্ষিত আছে।',
+      };
+    }
+  }
+
+  // Railway GraphQL API automatic env-var sync
+  const railwayToken = process.env.RAILWAY_API_TOKEN?.trim();
+  const railwayServiceId = process.env.RAILWAY_SERVICE_ID?.trim();
+  const railwayEnvId = process.env.RAILWAY_ENVIRONMENT_ID?.trim();
+  if (railwayToken && railwayServiceId && railwayEnvId) {
+    try {
+      const variablesObj = Object.fromEntries(entries);
+      const query = `mutation VariableCollectionUpsert($input: VariableCollectionUpsertInput!) {
+        variableCollectionUpsert(input: $input)
+      }`;
+      const gqlRes = await fetch('https://backboard.railway.com/graphql/v2', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${railwayToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          query,
+          variables: {
+            input: {
+              serviceId: railwayServiceId,
+              environmentId: railwayEnvId,
+              variables: variablesObj,
+            },
+          },
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const gqlData = (await gqlRes.json().catch(() => ({}))) as {errors?: Array<{message?: string}>};
+      if (gqlRes.ok && !gqlData.errors?.length) {
+        return {
+          platform: 'railway',
+          synced: true,
+          detail: 'Railway-এর Variables-এ স্বয়ংক্রিয়ভাবে সেভ হয়েছে।',
+        };
+      }
+      return {
+        platform: 'railway',
+        synced: false,
+        detail: 'Railway Env সিঙ্ক ব্যর্থ হয়েছে; এনক্রিপ্টেড ভল্টে সংরক্ষিত আছে।',
+      };
+    } catch {
+      return {
+        platform: 'railway',
+        synced: false,
+        detail: 'Railway API-এ সংযোগ করা যায়নি; এনক্রিপ্টেড ভল্টে সংরক্ষিত আছে।',
+      };
+    }
+  }
+
+  return {
+    platform: 'vault',
+    synced: true,
+    detail:
+      'সার্ভারের এনক্রিপ্টেড ভল্টে সংরক্ষিত ও সক্রিয় করা হয়েছে। Render/Railway-এ অটো-সিঙ্ক করতে চাইলে শুধু Host API Key দিন অথবা নিচের .env ডাউনলোড বাটন ব্যবহার করুন।',
+  };
+}

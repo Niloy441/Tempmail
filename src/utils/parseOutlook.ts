@@ -384,3 +384,188 @@ export async function readOutlookUploadFile(file: File): Promise<string> {
   }
   return file.text();
 }
+
+export type GetInboxAccountItem =
+  | {
+      kind: 'oauth';
+      email: string;
+      refreshToken: string;
+      clientId: string;
+      clientSecret?: string;
+    }
+  | {
+      kind: 'roundcube';
+      email: string;
+      password: string;
+      host?: string;
+      port?: number;
+    };
+
+export interface GetInboxBulkParseResult {
+  items: GetInboxAccountItem[];
+  invalidLines: InvalidOutlookLine[];
+  duplicateCount: number;
+}
+
+/**
+ * Parses MailGen-style bulk inbox lines for Graph API, OAuth2 (IMAP/POP3), or Roundcube.
+ * Supports:
+ * - email|refresh_token|client_id|client_secret
+ * - email|refresh_token|client_id
+ * - email|password|refresh_token|client_id (drops password in OAuth mode)
+ * - email|password (or email|password|host|port) in Roundcube mode
+ * - Any delimiter (|, :, ::, ;, ,, tab, ----, space), JSON arrays/objects, or Excel/Google Sheet exports.
+ */
+export function parseGetInboxBulk(
+  rawText: string,
+  mode: 'graph' | 'oauth2_imap' | 'roundcube',
+): GetInboxBulkParseResult {
+  const deduped = new Map<string, GetInboxAccountItem>();
+  const invalidLines: InvalidOutlookLine[] = [];
+  let duplicateCount = 0;
+
+  if (mode === 'roundcube') {
+    const lines = rawText.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i].trim();
+      if (!line || /^[-=*_#]{3,}$/.test(line) || /^(#|\/\/)/.test(line)) continue;
+      if (
+        !EMAIL_TOKEN_RE.test(line) &&
+        /(email|mail|user|account)/i.test(line) &&
+        /(pass|pwd|host|imap)/i.test(line)
+      ) {
+        continue;
+      }
+      const cleaned = line.replace(/^\d{1,5}[.)]\s+/, '').trim();
+      let parts = cleaned
+        .split(/\s*\|\s*|\s*-{3,}\s*|\s*::+\s*|\s*;\s*|\t+|\s*,\s*/)
+        .map(stripWrappingQuotes)
+        .filter(Boolean);
+      if (parts.length < 2 && cleaned.includes(':')) {
+        parts = cleaned.split(':').map(stripWrappingQuotes).filter(Boolean);
+      }
+      if (parts.length < 2) {
+        parts = cleaned.split(/\s+/).map(stripWrappingQuotes).filter(Boolean);
+      }
+      const emailIdx = parts.findIndex((p) => EMAIL_EXACT_RE.test(p));
+      const email = emailIdx >= 0 ? parts[emailIdx].toLowerCase() : '';
+      const rest = parts.filter((_, idx) => idx !== emailIdx);
+      const password = rest[0] ?? '';
+      const host = rest[1] && !/^\d+$/.test(rest[1]) ? rest[1] : undefined;
+      const portRaw = rest[2] ?? (rest[1] && /^\d+$/.test(rest[1]) ? rest[1] : '');
+      const portNum = portRaw ? Number.parseInt(portRaw, 10) : undefined;
+      const port = portNum && portNum >= 1 && portNum <= 65535 ? portNum : undefined;
+
+      if (!email || !password) {
+        invalidLines.push({
+          lineNumber: i + 1,
+          preview: maskPreview(line),
+          reason: !email ? 'ইমেইল ঠিকানা পাওয়া যায়নি' : 'পাসওয়ার্ড পাওয়া যায়নি',
+        });
+        continue;
+      }
+      if (deduped.has(email)) duplicateCount += 1;
+      deduped.set(email, {kind: 'roundcube', email, password, host, port});
+    }
+    return {items: Array.from(deduped.values()), invalidLines, duplicateCount};
+  }
+
+  // OAuth modes (Graph API / OAuth2 IMAP) — supports optional 4th column client_secret
+  const lines = rawText.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].trim();
+    if (!line || /^[-=*_#]{3,}$/.test(line) || /^(#|\/\/)/.test(line)) continue;
+    if (
+      !EMAIL_TOKEN_RE.test(line) &&
+      !UUID_TOKEN_RE.test(line) &&
+      /(email|e-?mail|mail|account|username)/i.test(line) &&
+      /(refresh|token|client|secret|pass)/i.test(line)
+    ) {
+      continue;
+    }
+
+    const parts = splitLineFlexibly(line);
+    const emailIdx = parts.findIndex((p) => EMAIL_EXACT_RE.test(p));
+    const uuidIdx = parts.findIndex((p) => UUID_EXACT_RE.test(p));
+    const email =
+      emailIdx >= 0
+        ? parts[emailIdx].toLowerCase()
+        : (line.match(EMAIL_TOKEN_RE)?.[0]?.toLowerCase() ?? '');
+    const clientId =
+      uuidIdx >= 0
+        ? parts[uuidIdx].toLowerCase()
+        : (line.match(UUID_TOKEN_RE)?.[0]?.toLowerCase() ?? '');
+
+    // Identify refresh token (prefer M.* or longest non-email/non-UUID part >= 20 chars)
+    let tokenIdx = -1;
+    let bestScore = -1;
+    for (let p = 0; p < parts.length; p += 1) {
+      if (p === emailIdx || p === uuidIdx) continue;
+      const val = parts[p];
+      if (val.length < 20 || val.length > 4096 || /^https?:\/\//i.test(val)) continue;
+      const score = (/^M\./i.test(val) ? 10000 : 0) + val.length;
+      if (score > bestScore) {
+        bestScore = score;
+        tokenIdx = p;
+      }
+    }
+    const refreshToken =
+      tokenIdx >= 0
+        ? parts[tokenIdx]
+        : (line.match(/M\.[A-Za-z0-9._!$-]{20,}/)?.[0] ?? '');
+
+    // In MailGen format `email|refresh_token|client_id|client_secret`, a column AFTER client_id is client_secret
+    let clientSecret: string | undefined;
+    if (uuidIdx >= 0 && parts.length > uuidIdx + 1) {
+      const candidate = parts[uuidIdx + 1];
+      if (
+        uuidIdx + 1 !== emailIdx &&
+        uuidIdx + 1 !== tokenIdx &&
+        candidate &&
+        candidate.length >= 6 &&
+        candidate.length <= 512
+      ) {
+        clientSecret = candidate;
+      }
+    }
+
+    if (!email || !clientId || !refreshToken || refreshToken.length < 20) {
+      invalidLines.push({
+        lineNumber: i + 1,
+        preview: maskPreview(line),
+        reason: !email
+          ? 'ইমেইল ঠিকানা পাওয়া যায়নি'
+          : !clientId
+            ? 'Client ID (UUID) পাওয়া যায়নি'
+            : 'বৈধ Refresh Token পাওয়া যায়নি',
+      });
+      continue;
+    }
+
+    if (deduped.has(email)) duplicateCount += 1;
+    deduped.set(email, {
+      kind: 'oauth',
+      email,
+      refreshToken,
+      clientId,
+      ...(clientSecret ? {clientSecret} : {}),
+    });
+  }
+
+  // Fallback to universal JSON/KV parser if no line items matched
+  if (deduped.size === 0 && (rawText.trim().startsWith('[') || rawText.trim().startsWith('{') || /refresh[_\s-]*token\s*[:=]/i.test(rawText))) {
+    const universal = parseOutlookBulk(rawText);
+    return {
+      items: universal.entries.map((e) => ({
+        kind: 'oauth',
+        email: e.email,
+        refreshToken: e.refreshToken,
+        clientId: e.clientId,
+      })),
+      invalidLines: universal.invalidLines,
+      duplicateCount: universal.duplicateCount,
+    };
+  }
+
+  return {items: Array.from(deduped.values()), invalidLines, duplicateCount};
+}

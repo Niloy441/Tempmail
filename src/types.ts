@@ -275,3 +275,41 @@ export type ServerStreamEvent =
   | {type: 'session:updated'; payload: InboxSnapshot}
   | {type: 'session:expired'; payload: {reason: string}}
   | {type: 'error'; payload: {message: string}};
+
+export type DirectInboxMode = 'graph' | 'oauth2_imap' | 'roundcube';
+
+export interface DirectInboxMessage {
+  id: string;
+  from: string;
+  subject: string;
+  excerpt: string;
+  date: string;
+  timestamp: number;
+  read: boolean;
+  recipient: string;
+  hasAttachments: boolean;
+  contentType: string;
+  sanitizedHtml: string;
+  plainText: string;
+  detectedCodes: string[];
+}
+
+export interface HostEnvSyncResult {
+  platform: 'render' | 'railway' | 'vault';
+  synced: boolean;
+  detail: string;
+}
+
+export interface CloudflareVaultConfig {
+  configured: boolean;
+  source: 'env' | 'vault' | 'none';
+  maskedToken: string;
+  accountId: string;
+  webhookSecretConfigured: boolean;
+  hostPlatform: 'render' | 'railway' | 'none';
+  autoSyncSupported: boolean;
+  zones: string[];
+  webhookUrl: string;
+  lastSyncedTo: string;
+  lastSyncedAt: number;
+}
