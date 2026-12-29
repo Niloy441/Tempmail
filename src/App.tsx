@@ -9,6 +9,7 @@ import {
   deleteMessage,
   downloadMessageEml,
   fetchActivationStatus,
+  fetchAuthPolicy,
   fetchCurrentUser,
   fetchDomains,
   fetchMessageDetail,
@@ -28,6 +29,7 @@ import {
 import {ActivationKeyModal} from './components/ActivationKeyModal.tsx';
 import {AddressCommandBar} from './components/AddressCommandBar.tsx';
 import {AdminPanel} from './components/AdminPanel.tsx';
+import {AuthGatePage} from './components/AuthGatePage.tsx';
 import {AuthModal} from './components/AuthModal.tsx';
 import {ConnectionsModal} from './components/ConnectionsModal.tsx';
 import {CustomAddressModal} from './components/CustomAddressModal.tsx';
@@ -39,6 +41,7 @@ import {MessageReader} from './components/MessageReader.tsx';
 import type {
   ActivationStatus,
   AppFeatures,
+  AuthPolicy,
   AuthUser,
   DomainOption,
   EmailDetail,
@@ -121,26 +124,122 @@ export default function App() {
   const isAdminRoute = pathname === '/niloy' || pathname === '/niloy/';
   const isGetInboxRoute = pathname === '/get-inbox' || pathname === '/get-inbox/';
 
+  const [authChecking, setAuthChecking] = useState(!isAdminRoute);
+  const [authPolicy, setAuthPolicy] = useState<AuthPolicy | null>(null);
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [sessionUser, setSessionUser] = useState<AuthUser | null>(null);
+  const [gateNotice, setGateNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isAdminRoute) {
+      setAuthChecking(false);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      const [policyRes, userRes] = await Promise.all([
+        fetchAuthPolicy(),
+        fetchCurrentUser(),
+      ]);
+      if (cancelled) return;
+      setAuthPolicy(policyRes);
+      if (userRes && !policyRes.ipLocked && !policyRes.vpnBlocked) {
+        setSessionToken(userRes.token);
+        setSessionUser(userRes.user);
+      } else {
+        setSessionToken(null);
+        setSessionUser(null);
+      }
+      setAuthChecking(false);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdminRoute]);
+
+  const handleGateAuthenticated = useCallback((nextToken: string, nextUser: AuthUser) => {
+    setGateNotice(null);
+    setSessionToken(nextToken);
+    setSessionUser(nextUser);
+  }, []);
+
+  const handleSessionEnded = useCallback((notice?: string) => {
+    setSessionToken(null);
+    setSessionUser(null);
+    if (notice) setGateNotice(notice);
+    void fetchAuthPolicy().then((p) => setAuthPolicy(p));
+  }, []);
+
   if (isAdminRoute) {
     return <AdminPanel />;
+  }
+
+  if (authChecking) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#040712] text-sm text-slate-300">
+        <div className="h-8 w-8 animate-spin rounded-full border-2 border-cyan-400/25 border-t-cyan-400" />
+        <p className="font-display text-xs tracking-wide text-slate-400">
+          সুরক্ষিত সংযোগ যাচাই হচ্ছে...
+        </p>
+      </div>
+    );
+  }
+
+  const gateRequired = authPolicy ? authPolicy.requireLoginGate !== false : true;
+  const hardBlocked = Boolean(authPolicy?.ipLocked || authPolicy?.vpnBlocked);
+
+  if (hardBlocked || (gateRequired && !sessionUser)) {
+    return (
+      <AuthGatePage
+        initialPolicy={authPolicy}
+        externalNotice={gateNotice}
+        onAuthenticated={handleGateAuthenticated}
+      />
+    );
   }
 
   if (isGetInboxRoute) {
     return <GetInboxPage onBack={() => navigate('/')} />;
   }
 
-  return <MainInboxApp onOpenGetInbox={() => navigate('/get-inbox')} />;
+  return (
+    <MainInboxApp
+      initialUserToken={sessionToken}
+      initialAuthUser={sessionUser}
+      requireLoginGate={gateRequired}
+      onOpenGetInbox={() => navigate('/get-inbox')}
+      onAuthSync={(tok, usr) => {
+        setSessionToken(tok);
+        setSessionUser(usr);
+      }}
+      onSessionEnded={handleSessionEnded}
+    />
+  );
 }
 
-function MainInboxApp({onOpenGetInbox}: {onOpenGetInbox: () => void}) {
+function MainInboxApp({
+  initialUserToken,
+  initialAuthUser,
+  requireLoginGate,
+  onOpenGetInbox,
+  onAuthSync,
+  onSessionEnded,
+}: {
+  initialUserToken: string | null;
+  initialAuthUser: AuthUser | null;
+  requireLoginGate: boolean;
+  onOpenGetInbox: () => void;
+  onAuthSync: (tok: string | null, usr: AuthUser | null) => void;
+  onSessionEnded: (notice?: string) => void;
+}) {
   const [domains, setDomains] = useState<DomainOption[]>(FALLBACK_DOMAINS);
   const [googleDomainNotice, setGoogleDomainNotice] = useState('');
   const [apiKeyProvider, setApiKeyProvider] = useState<string | null>(null);
   const [features, setFeatures] = useState<AppFeatures>(DEFAULT_FEATURES);
 
-  // User auth state restored from persistent cookie + kept in JS memory
-  const [userToken, setUserToken] = useState<string | null>(null);
-  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  // User auth state restored from App gate + kept in JS memory
+  const [userToken, setUserToken] = useState<string | null>(initialUserToken);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(initialAuthUser);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authInitialMode, setAuthInitialMode] = useState<'login' | 'signup'>('login');
 
@@ -296,17 +395,12 @@ function MainInboxApp({onOpenGetInbox}: {onOpenGetInbox: () => void}) {
     [applySnapshot, showToast, userToken],
   );
 
-  // Restore user session, domains, activation status, and persistent Outlook accounts on initial load
+  // Load domains, activation status, and inbox session (auth already verified by App gate)
   useEffect(() => {
     if (initialBootRef.current) return;
     initialBootRef.current = true;
     void (async () => {
-      const existingAuth = await fetchCurrentUser();
-      const bootUserToken = existingAuth?.token ?? null;
-      if (existingAuth) {
-        setUserToken(existingAuth.token);
-        setAuthUser(existingAuth.user);
-      }
+      const bootUserToken = initialUserToken;
       const [info] = await Promise.all([
         refreshDomainCatalog(bootUserToken),
         refreshActivation(bootUserToken),
@@ -318,7 +412,7 @@ function MainInboxApp({onOpenGetInbox}: {onOpenGetInbox: () => void}) {
       }
       await applyNewInbox(undefined, bootUserToken);
     })();
-  }, [applyNewInbox, refreshActivation, refreshDomainCatalog]);
+  }, [applyNewInbox, initialUserToken, refreshActivation, refreshDomainCatalog]);
 
   useEffect(() => {
     if (!expiresAt) return;
@@ -758,6 +852,7 @@ function MainInboxApp({onOpenGetInbox}: {onOpenGetInbox: () => void}) {
     (nextToken: string, nextUser: AuthUser) => {
       setUserToken(nextToken);
       setAuthUser(nextUser);
+      onAuthSync(nextToken, nextUser);
       showToast('success', `স্বাগতম, ${nextUser.username}!`);
       void refreshDomainCatalog(nextToken);
       void refreshActivation(nextToken);
@@ -767,13 +862,18 @@ function MainInboxApp({onOpenGetInbox}: {onOpenGetInbox: () => void}) {
           .catch(() => undefined);
       }
     },
-    [token, applySnapshot, refreshActivation, refreshDomainCatalog, showToast],
+    [token, applySnapshot, onAuthSync, refreshActivation, refreshDomainCatalog, showToast],
   );
 
   const handleUserLogout = useCallback(() => {
     if (userToken) void logoutUser(userToken);
     setUserToken(null);
     setAuthUser(null);
+    if (requireLoginGate || features.requireLoginGate !== false) {
+      onSessionEnded('আপনি সফলভাবে লগআউট হয়েছেন। আবার প্রবেশ করতে লগইন করুন।');
+      return;
+    }
+    onAuthSync(null, null);
     showToast('info', 'আপনি লগআউট হয়েছেন।');
     void refreshDomainCatalog(null);
     void refreshActivation(null);
@@ -782,7 +882,18 @@ function MainInboxApp({onOpenGetInbox}: {onOpenGetInbox: () => void}) {
         .then((snapshot) => applySnapshot(snapshot))
         .catch(() => undefined);
     }
-  }, [userToken, token, applySnapshot, refreshActivation, refreshDomainCatalog, showToast]);
+  }, [
+    userToken,
+    token,
+    requireLoginGate,
+    features.requireLoginGate,
+    applySnapshot,
+    onAuthSync,
+    onSessionEnded,
+    refreshActivation,
+    refreshDomainCatalog,
+    showToast,
+  ]);
 
   const handleSessionSnapshot = useCallback(
     (snapshot: InboxSnapshot) => {

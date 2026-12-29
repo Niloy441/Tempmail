@@ -25,6 +25,7 @@ import {
   syncEnvToHostPlatform,
   verifyCloudflareToken,
 } from './cloudflareApi.ts';
+import {detectVpnOrProxy} from './vpnDetect.ts';
 import {
   toPublicGmailAccount,
   verifyAndSyncGmailAccount,
@@ -110,6 +111,28 @@ import {
   updateOutlookAccountTokens,
   verifyPassword,
   verifySecretSafe,
+  banUserPermanently,
+  checkLoginCooldown,
+  clearMultiAccountStrikes,
+  countBannedUsers,
+  countMultiAccountStrikes,
+  countUnresolvedSecurityAlerts,
+  createSecurityAlert,
+  deleteSecurityAlert,
+  findExistingUserByIpOrDevice,
+  isIpOrDeviceLocked,
+  listIpLocks,
+  listRecentMultiAccountStrikes,
+  listSecurityAlerts,
+  lockIpAddress,
+  recordFailedLoginAttempt,
+  recordMultiAccountStrike,
+  resetLoginCooldown,
+  resolveSecurityAlert,
+  setUserSignupMeta,
+  unbanUserAndUnlockIp,
+  unlockIpAddress,
+  updateUserLastSeenNetwork,
   type CloudflareSubdomainRow,
   type CustomDomainRow,
   type OutlookAccountRow,
@@ -234,6 +257,9 @@ function getAppFeatures() {
     enableActivationKeys: getBooleanSetting('enable_activation_keys', false),
     requireActivationGlobally: getBooleanSetting('require_activation_globally', false),
     maintenanceMode: getBooleanSetting('maintenance_mode', false),
+    requireLoginGate: getBooleanSetting('require_login_gate', true),
+    enforceSingleAccount: getBooleanSetting('enforce_single_account', true),
+    blockVpnProxy: getBooleanSetting('block_vpn_proxy', false),
   };
 }
 
@@ -2119,6 +2145,113 @@ async function startServer(): Promise<void> {
     });
   });
 
+  // Public minimal auth policy (no internal data exposed)
+  app.get('/api/auth/policy', async (req, res) => {
+    const ip = getClientIp(req);
+    const clientId = getClientIdFromHeader(req) ?? '';
+    const features = getAppFeatures();
+    const lock = isIpOrDeviceLocked(ip, clientId);
+    let vpnBlocked = false;
+    let vpnReason = '';
+    if (features.blockVpnProxy && !lock) {
+      const check = await detectVpnOrProxy(req, ip);
+      if (check.isVpnOrProxy) {
+        vpnBlocked = true;
+        vpnReason = check.reason;
+      }
+    }
+    res.json({
+      requireLoginGate: features.requireLoginGate,
+      allowSignup: features.allowSignup,
+      enforceSingleAccount: features.enforceSingleAccount,
+      blockVpnProxy: features.blockVpnProxy,
+      maxStrikes: Math.min(10, Math.max(1, getIntSetting('max_multi_account_strikes', 3))),
+      ipLocked: Boolean(lock),
+      lockReason: lock?.reason ?? '',
+      vpnBlocked,
+      vpnReason,
+    });
+  });
+
+  // Global server-side Security Gate: blocks locked IPs, VPN/Proxy (when enabled), and unauthenticated access to all inner APIs
+  const PUBLIC_API_EXACT = new Set([
+    '/health',
+    '/auth/policy',
+    '/auth/login',
+    '/auth/signup',
+    '/auth/logout',
+    '/auth/me',
+    '/webhooks/cloudflare',
+  ]);
+
+  app.use('/api', async (req, res, next) => {
+    const subPath = req.path.replace(/\/+$/, '') || '/';
+    if (subPath.startsWith('/admin') || PUBLIC_API_EXACT.has(subPath)) {
+      next();
+      return;
+    }
+
+    const ip = getClientIp(req);
+    const clientId = getClientIdFromHeader(req) ?? '';
+    const lock = isIpOrDeviceLocked(ip, clientId);
+    if (lock) {
+      clearUserAuthCookie(res);
+      res.status(403).json({
+        error: 'আপনার আইপি ও অ্যাকাউন্ট স্থায়ীভাবে ব্যান করা হয়েছে। অ্যাডমিন আনব্যান না করা পর্যন্ত প্রবেশ করতে পারবেন না।',
+        code: 'IP_LOCKED',
+      });
+      return;
+    }
+
+    const features = getAppFeatures();
+    if (features.blockVpnProxy) {
+      const vpnCheck = await detectVpnOrProxy(req, ip);
+      if (vpnCheck.isVpnOrProxy) {
+        if (checkRateLimit(`vpnalert:${ip}`, 1, 5 * 60_000)) {
+          createSecurityAlert({
+            type: 'vpn_blocked',
+            severity: 'info',
+            message: `VPN/প্রক্সি ব্যবহার করে প্রবেশের চেষ্টা ব্লক করা হয়েছে (${vpnCheck.provider || 'Unknown'})।`,
+            ip,
+            deviceId: clientId,
+          });
+        }
+        res.status(403).json({
+          error: 'VPN বা প্রক্সি দিয়ে প্রবেশ করা যাবে না। অনুগ্রহ করে VPN বন্ধ করে আবার চেষ্টা করুন।',
+          code: 'VPN_BLOCKED',
+        });
+        return;
+      }
+    }
+
+    const userCtx = getUserFromHeader(req);
+    if (userCtx) {
+      if (userCtx.user.banned === 1 || userCtx.user.disabled === 1) {
+        deleteUserSessionByToken(userCtx.token);
+        clearUserAuthCookie(res);
+        res.status(403).json({
+          error:
+            userCtx.user.banned === 1
+              ? 'আপনার অ্যাকাউন্টটি স্থায়ীভাবে ব্যান করা হয়েছে। অ্যাডমিন আনব্যান না করা পর্যন্ত প্রবেশ করা যাবে না।'
+              : 'এই অ্যাকাউন্টটি অ্যাডমিন দ্বারা স্থগিত করা হয়েছে।',
+          code: 'ACCOUNT_BANNED',
+        });
+        return;
+      }
+      if (ip || clientId) {
+        updateUserLastSeenNetwork(userCtx.user.id, ip, clientId);
+      }
+    } else if (features.requireLoginGate) {
+      res.status(401).json({
+        error: 'ভিতরে প্রবেশ করতে অবশ্যই লগইন করুন।',
+        code: 'LOGIN_REQUIRED',
+      });
+      return;
+    }
+
+    next();
+  });
+
   app.get('/api/domains', async (req, res) => {
     const features = getAppFeatures();
     const rawCatalog = await getDomainCatalog();
@@ -3178,14 +3311,46 @@ async function startServer(): Promise<void> {
     res.json(snapshot);
   });
 
-  // Regular username/password signup & login (no Gmail required)
-  app.post('/api/auth/signup', (req, res) => {
+  // Regular username/password signup & login with 3-strike multi-account protection, IP lock & VPN guard
+  app.post('/api/auth/signup', async (req, res) => {
     const ip = getClientIp(req);
+    const clientId = getClientIdFromHeader(req) ?? '';
     if (!checkRateLimit(`signup:${ip}`, 15, 60_000)) {
       res.status(429).json({error: 'অনেক দ্রুত চেষ্টা করা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।'});
       return;
     }
-    if (!getBooleanSetting('allow_signup', true)) {
+
+    const lock = isIpOrDeviceLocked(ip, clientId);
+    if (lock) {
+      res.status(403).json({
+        error: 'আপনার আইপি ও অ্যাকাউন্ট স্থায়ীভাবে ব্যান করা হয়েছে। অ্যাডমিন আনব্যান না করা পর্যন্ত নতুন অ্যাকাউন্ট খুলতে পারবেন না।',
+        code: 'IP_LOCKED',
+      });
+      return;
+    }
+
+    const features = getAppFeatures();
+    if (features.blockVpnProxy) {
+      const vpnCheck = await detectVpnOrProxy(req, ip);
+      if (vpnCheck.isVpnOrProxy) {
+        if (checkRateLimit(`vpnalert:${ip}`, 1, 5 * 60_000)) {
+          createSecurityAlert({
+            type: 'vpn_blocked',
+            severity: 'warning',
+            message: `VPN/প্রক্সি ব্যবহার করে সাইনআপের চেষ্টা ব্লক করা হয়েছে (${vpnCheck.provider || 'Unknown'})।`,
+            ip,
+            deviceId: clientId,
+          });
+        }
+        res.status(403).json({
+          error: 'VPN বা প্রক্সি দিয়ে অ্যাকাউন্ট তৈরি করা যাবে না। অনুগ্রহ করে VPN বন্ধ করে চেষ্টা করুন।',
+          code: 'VPN_BLOCKED',
+        });
+        return;
+      }
+    }
+
+    if (!features.allowSignup) {
       res.status(403).json({error: 'নতুন অ্যাকাউন্ট তৈরি বর্তমানে অ্যাডমিন দ্বারা বন্ধ রাখা হয়েছে।'});
       return;
     }
@@ -3200,12 +3365,95 @@ async function startServer(): Promise<void> {
       res.status(400).json({error: 'পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।'});
       return;
     }
+
+    // Check existing account from the same IP or Device (anti-multi-account 3-strike ban)
+    if (features.enforceSingleAccount) {
+      const existingOwner = findExistingUserByIpOrDevice(ip, clientId);
+      if (existingOwner) {
+        const maxStrikes = Math.min(10, Math.max(1, getIntSetting('max_multi_account_strikes', 3)));
+        const strikeCount = recordMultiAccountStrike({
+          ip,
+          deviceId: clientId,
+          existingUserId: existingOwner.id,
+          existingUsername: existingOwner.username,
+          attemptedUsername: username,
+        });
+
+        if (strikeCount >= maxStrikes) {
+          const banReason = `একাধিক অ্যাকাউন্ট তৈরির চেষ্টা (${strikeCount}/${maxStrikes} স্ট্রাইক): "${existingOwner.username}" এবং "${username}"`;
+          // 1. Permanently ban the existing account
+          banUserPermanently(existingOwner.id, banReason);
+
+          // 2. Record & permanently ban the attempted second account too (if username not already taken)
+          let duplicateUser: UserRow | null = findUserByUsername(username);
+          if (!duplicateUser) {
+            duplicateUser = createUser(username, password);
+            setUserSignupMeta(duplicateUser.id, ip, clientId);
+          }
+          if (duplicateUser.id !== existingOwner.id) {
+            banUserPermanently(duplicateUser.id, banReason);
+          }
+
+          // 3. Permanently lock IP + device
+          lockIpAddress({
+            ip,
+            deviceId: clientId,
+            reason: banReason,
+            relatedUserId: existingOwner.id,
+            relatedUsername: existingOwner.username,
+          });
+
+          // 4. Send high-priority alert directly to Admin Panel
+          createSecurityAlert({
+            type: 'multi_account_ban',
+            severity: 'critical',
+            message: `অটো-ব্যান! "${existingOwner.username}" ও "${username}" — একই আইপি/ডিভাইস থেকে ${maxStrikes} বার অ্যাকাউন্ট খোলার চেষ্টায় উভয় আইডি ও আইপি স্থায়ীভাবে লক করা হয়েছে।`,
+            userId: existingOwner.id,
+            username: existingOwner.username,
+            relatedUserId: duplicateUser.id,
+            relatedUsername: duplicateUser.username,
+            ip,
+            deviceId: clientId,
+          });
+
+          clearUserAuthCookie(res);
+          res.status(403).json({
+            error: `সতর্কতা অতিক্রম (${strikeCount}/${maxStrikes})! আপনার আগের অ্যাকাউন্ট "${existingOwner.username}" ও নতুন অ্যাকাউন্ট "${username}" উভয়টি এবং আপনার আইপি স্থায়ীভাবে ব্যান করা হয়েছে। অ্যাডমিন আনব্যান না করা পর্যন্ত প্রবেশ করতে পারবেন না।`,
+            code: 'MULTI_ACCOUNT_BANNED',
+            strikeCount,
+            maxStrikes,
+          });
+          return;
+        }
+
+        const remaining = maxStrikes - strikeCount;
+        createSecurityAlert({
+          type: 'multi_account_strike',
+          severity: 'warning',
+          message: `একাধিক অ্যাকাউন্ট তৈরির সতর্কতা (${strikeCount}/${maxStrikes}): "${existingOwner.username}" থাকা অবস্থায় "${username}" খোলার চেষ্টা।`,
+          userId: existingOwner.id,
+          username: existingOwner.username,
+          relatedUsername: username,
+          ip,
+          deviceId: clientId,
+        });
+
+        res.status(409).json({
+          error: `সতর্কতা (${strikeCount}/${maxStrikes}): এই ডিভাইস/আইপি থেকে ইতিমধ্যেই একটি অ্যাকাউন্ট ("${existingOwner.username}") খোলা আছে। একই ইউজার একাধিক অ্যাকাউন্ট করতে পারবেন না। আর ${remaining} বার চেষ্টা করলে উভয় আইডি ও আইপি স্থায়ীভাবে ব্যান হবে!`,
+          code: 'MULTI_ACCOUNT_WARNING',
+          strikeCount,
+          maxStrikes,
+        });
+        return;
+      }
+    }
+
     if (findUserByUsername(username)) {
       res.status(409).json({error: 'এই ইউজারনেমটি ইতিমধ্যেই ব্যবহৃত হচ্ছে। অন্য নাম দিন।'});
       return;
     }
     const user = createUser(username, password);
-    const clientId = getClientIdFromHeader(req);
+    setUserSignupMeta(user.id, ip, clientId);
     if (clientId) {
       adoptGuestOutlookAccountsForUser(clientId, user.id);
       adoptGuestSubdomainsForUser(clientId, user.id);
@@ -3218,25 +3466,113 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const ip = getClientIp(req);
+    const clientId = getClientIdFromHeader(req) ?? '';
     if (!checkRateLimit(`login:${ip}`, 20, 60_000)) {
       res.status(429).json({error: 'অনেক দ্রুত চেষ্টা করা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।'});
       return;
     }
+
+    const lock = isIpOrDeviceLocked(ip, clientId);
+    if (lock) {
+      clearUserAuthCookie(res);
+      res.status(403).json({
+        error: 'আপনার আইপি ও অ্যাকাউন্ট স্থায়ীভাবে ব্যান করা হয়েছে। অ্যাডমিন আনব্যান না করা পর্যন্ত লগইন করতে পারবেন না।',
+        code: 'IP_LOCKED',
+      });
+      return;
+    }
+
+    const features = getAppFeatures();
+    if (features.blockVpnProxy) {
+      const vpnCheck = await detectVpnOrProxy(req, ip);
+      if (vpnCheck.isVpnOrProxy) {
+        if (checkRateLimit(`vpnalert:${ip}`, 1, 5 * 60_000)) {
+          createSecurityAlert({
+            type: 'vpn_blocked',
+            severity: 'warning',
+            message: `VPN/প্রক্সি ব্যবহার করে লগইনের চেষ্টা ব্লক করা হয়েছে (${vpnCheck.provider || 'Unknown'})।`,
+            ip,
+            deviceId: clientId,
+          });
+        }
+        res.status(403).json({
+          error: 'VPN বা প্রক্সি দিয়ে লগইন করা যাবে না। অনুগ্রহ করে VPN বন্ধ করে চেষ্টা করুন।',
+          code: 'VPN_BLOCKED',
+        });
+        return;
+      }
+    }
+
     const username =
       typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const cooldownKeys = [`user:${username || 'unknown'}:${ip}`, `user-ip:${ip}`];
+    const activeCooldown = checkLoginCooldown(cooldownKeys);
+    if (activeCooldown.blocked) {
+      res.setHeader('Retry-After', String(activeCooldown.retryAfterSeconds));
+      res.status(429).json({
+        error: `বারবার ভুল পাসওয়ার্ড দেওয়ার কারণে লগইন সাময়িকভাবে লক করা হয়েছে। ${activeCooldown.retryAfterSeconds} সেকেন্ড পর আবার চেষ্টা করুন।`,
+        code: 'LOGIN_COOLDOWN',
+        retryAfterSeconds: activeCooldown.retryAfterSeconds,
+        failedCount: activeCooldown.failedCount,
+        lockedUntil: activeCooldown.lockedUntil,
+      });
+      return;
+    }
+
     const user = findUserByUsername(username);
     if (!user || !verifyPassword(password, user.password_hash)) {
-      res.status(401).json({error: 'ইউজারনেম বা পাসওয়ার্ড সঠিক নয়।'});
+      const userState = recordFailedLoginAttempt({
+        key: `user:${username || 'unknown'}:${ip}`,
+        scope: 'user',
+        username: username || 'unknown',
+        ip,
+      });
+      const ipState = recordFailedLoginAttempt({
+        key: `user-ip:${ip}`,
+        scope: 'user',
+        username: username || 'unknown',
+        ip,
+      });
+      const retryAfterSeconds = Math.max(userState.retryAfterSeconds, ipState.retryAfterSeconds);
+      const failedCount = Math.max(userState.failedCount, ipState.failedCount);
+      const lockedUntil = Math.max(userState.lockedUntil, ipState.lockedUntil);
+      if (retryAfterSeconds > 0) {
+        res.setHeader('Retry-After', String(retryAfterSeconds));
+        res.status(429).json({
+          error: `পাসওয়ার্ড সঠিক নয়। নিরাপত্তার জন্য ${retryAfterSeconds} সেকেন্ড পর আবার চেষ্টা করুন।`,
+          code: 'LOGIN_COOLDOWN',
+          retryAfterSeconds,
+          failedCount,
+          lockedUntil,
+        });
+        return;
+      }
+      res.status(401).json({
+        error: 'ইউজারনেম বা পাসওয়ার্ড সঠিক নয়। পরেরবার ভুল করলে অপেক্ষার সময় (টাইমার) চালু হবে।',
+        code: 'INVALID_CREDENTIALS',
+        failedCount,
+      });
+      return;
+    }
+    resetLoginCooldown(cooldownKeys);
+    if (user.banned === 1) {
+      clearUserAuthCookie(res);
+      res.status(403).json({
+        error: `এই অ্যাকাউন্টটি স্থায়ীভাবে ব্যান করা হয়েছে।${user.ban_reason ? ` কারণ: ${user.ban_reason}` : ''}`,
+        code: 'ACCOUNT_BANNED',
+      });
       return;
     }
     if (user.disabled === 1) {
+      clearUserAuthCookie(res);
       res.status(403).json({error: 'এই অ্যাকাউন্টটি অ্যাডমিন দ্বারা স্থগিত করা হয়েছে।'});
       return;
     }
-    const clientId = getClientIdFromHeader(req);
+
+    updateUserLastSeenNetwork(user.id, ip, clientId);
     if (clientId) {
       adoptGuestOutlookAccountsForUser(clientId, user.id);
       adoptGuestSubdomainsForUser(clientId, user.id);
@@ -3256,10 +3592,44 @@ async function startServer(): Promise<void> {
     res.json({ok: true});
   });
 
-  app.get('/api/auth/me', (req, res) => {
+  app.get('/api/auth/me', async (req, res) => {
+    const ip = getClientIp(req);
+    const clientId = getClientIdFromHeader(req) ?? '';
+    const lock = isIpOrDeviceLocked(ip, clientId);
+    if (lock) {
+      clearUserAuthCookie(res);
+      res.status(403).json({
+        error: 'আপনার আইপি ও অ্যাকাউন্ট স্থায়ীভাবে ব্যান করা হয়েছে।',
+        code: 'IP_LOCKED',
+      });
+      return;
+    }
+    const features = getAppFeatures();
+    if (features.blockVpnProxy) {
+      const vpnCheck = await detectVpnOrProxy(req, ip);
+      if (vpnCheck.isVpnOrProxy) {
+        res.status(403).json({
+          error: 'VPN বা প্রক্সি দিয়ে প্রবেশ করা যাবে না। অনুগ্রহ করে VPN বন্ধ করুন।',
+          code: 'VPN_BLOCKED',
+        });
+        return;
+      }
+    }
     const userCtx = getUserFromHeader(req);
     if (!userCtx) {
       res.status(401).json({error: 'লগইন করা নেই।'});
+      return;
+    }
+    if (userCtx.user.banned === 1 || userCtx.user.disabled === 1) {
+      deleteUserSessionByToken(userCtx.token);
+      clearUserAuthCookie(res);
+      res.status(403).json({
+        error:
+          userCtx.user.banned === 1
+            ? 'আপনার অ্যাকাউন্টটি স্থায়ীভাবে ব্যান করা হয়েছে।'
+            : 'এই অ্যাকাউন্টটি স্থগিত করা হয়েছে।',
+        code: 'ACCOUNT_BANNED',
+      });
       return;
     }
     res.json({
@@ -4078,10 +4448,24 @@ async function startServer(): Promise<void> {
 
   app.post('/api/admin/login', (req, res) => {
     const ip = getClientIp(req);
-    if (!checkRateLimit(`adminlogin:${ip}`, 12, 60_000)) {
+    if (!checkRateLimit(`adminlogin:${ip}`, 20, 60_000)) {
       res.status(429).json({error: 'অনেক দ্রুত চেষ্টা করা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।'});
       return;
     }
+    const cooldownKeys = [`admin:${ip}`];
+    const activeCooldown = checkLoginCooldown(cooldownKeys);
+    if (activeCooldown.blocked) {
+      res.setHeader('Retry-After', String(activeCooldown.retryAfterSeconds));
+      res.status(429).json({
+        error: `বারবার ভুল পাসওয়ার্ড দেওয়ার কারণে অ্যাডমিন লগইন সাময়িকভাবে লক করা হয়েছে। ${activeCooldown.retryAfterSeconds} সেকেন্ড পর আবার চেষ্টা করুন।`,
+        code: 'LOGIN_COOLDOWN',
+        retryAfterSeconds: activeCooldown.retryAfterSeconds,
+        failedCount: activeCooldown.failedCount,
+        lockedUntil: activeCooldown.lockedUntil,
+      });
+      return;
+    }
+
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     let valid = false;
     if (ENV_ADMIN_PASSWORD) {
@@ -4091,9 +4475,31 @@ async function startServer(): Promise<void> {
       valid = savedHash ? verifyPassword(password, savedHash) : false;
     }
     if (!valid) {
-      res.status(401).json({error: 'অ্যাডমিন পাসওয়ার্ড সঠিক নয়।'});
+      const state = recordFailedLoginAttempt({
+        key: `admin:${ip}`,
+        scope: 'admin',
+        username: 'admin',
+        ip,
+      });
+      if (state.retryAfterSeconds > 0) {
+        res.setHeader('Retry-After', String(state.retryAfterSeconds));
+        res.status(429).json({
+          error: `অ্যাডমিন পাসওয়ার্ড সঠিক নয়। নিরাপত্তার জন্য ${state.retryAfterSeconds} সেকেন্ড পর আবার চেষ্টা করুন।`,
+          code: 'LOGIN_COOLDOWN',
+          retryAfterSeconds: state.retryAfterSeconds,
+          failedCount: state.failedCount,
+          lockedUntil: state.lockedUntil,
+        });
+        return;
+      }
+      res.status(401).json({
+        error: 'অ্যাডমিন পাসওয়ার্ড সঠিক নয়। পরেরবার ভুল করলে অপেক্ষার সময় (টাইমার) চালু হবে।',
+        code: 'INVALID_CREDENTIALS',
+        failedCount: state.failedCount,
+      });
       return;
     }
+    resetLoginCooldown(cooldownKeys);
     const token = crypto.randomBytes(24).toString('hex');
     adminAuthSessions.set(token, {expiresAt: Date.now() + ADMIN_SESSION_TTL_MS});
     res.json({ok: true, token});
@@ -4141,6 +4547,9 @@ async function startServer(): Promise<void> {
         activeCloudflareMessages: countActiveCloudflareMessages(),
         activeGmailConnections,
         activeOutlookConnections: countSavedOutlookAccounts(),
+        bannedUsers: countBannedUsers(),
+        lockedIps: listIpLocks().length,
+        unresolvedAlerts: countUnresolvedSecurityAlerts(),
       },
       users: listAllUsers().map((u) => ({
         ...u,
@@ -4162,6 +4571,9 @@ async function startServer(): Promise<void> {
       outlookAccounts: savedOutlookAccounts,
       activationKeys: listAllActivationKeys(),
       activationRedemptions: listRecentActivationRedemptions(),
+      ipLocks: listIpLocks(),
+      securityAlerts: listSecurityAlerts(),
+      multiAccountStrikes: listRecentMultiAccountStrikes(),
       publicDomains,
       settings: {
         ...features,
@@ -4169,6 +4581,7 @@ async function startServer(): Promise<void> {
         maxSubdomainsPerUser: Math.max(0, getIntSetting('max_subdomains_per_user', 0)),
         subdomainTtlMinutes: Math.min(1440, Math.max(5, getIntSetting('subdomain_ttl_minutes', 60))),
         messageRetentionHours: getIntSetting('message_retention_hours', 24),
+        maxMultiAccountStrikes: Math.min(10, Math.max(1, getIntSetting('max_multi_account_strikes', 3))),
         envPasswordActive: Boolean(ENV_ADMIN_PASSWORD),
       },
     });
@@ -4229,6 +4642,87 @@ async function startServer(): Promise<void> {
           : Date.now();
       setUserActivatedUntil(id, baseMs + days * 24 * 60 * 60 * 1000, user.activated_key_id);
     }
+    res.json({ok: true});
+  });
+
+  app.post('/api/admin/users/:id/ban', requireAdmin, (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    const user = findUserById(id);
+    if (!user) {
+      res.status(404).json({error: 'ইউজার পাওয়া যায়নি।'});
+      return;
+    }
+    const reason =
+      typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim()
+        : 'অ্যাডমিন দ্বারা স্থায়ীভাবে ব্যান';
+    const lockIp = req.body?.lockIp !== false;
+    banUserPermanently(id, reason);
+    if (lockIp) {
+      const targetIp = user.last_ip || user.signup_ip || '';
+      if (targetIp || user.device_id) {
+        lockIpAddress({
+          ip: targetIp,
+          deviceId: user.device_id ?? '',
+          reason,
+          relatedUserId: user.id,
+          relatedUsername: user.username,
+        });
+      }
+    }
+    createSecurityAlert({
+      type: 'admin_ban',
+      severity: 'critical',
+      message: `অ্যাডমিন "${user.username}" অ্যাকাউন্টটি${lockIp ? ' ও আইপি সহ' : ''} ব্যান করেছেন।`,
+      userId: user.id,
+      username: user.username,
+      ip: user.last_ip || user.signup_ip || '',
+      deviceId: user.device_id ?? '',
+    });
+    res.json({ok: true});
+  });
+
+  app.post('/api/admin/users/:id/unban', requireAdmin, (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    if (!unbanUserAndUnlockIp(id)) {
+      res.status(404).json({error: 'ইউজার পাওয়া যায়নি।'});
+      return;
+    }
+    res.json({ok: true});
+  });
+
+  app.post('/api/admin/security/ip-locks', requireAdmin, (req, res) => {
+    const ip = typeof req.body?.ip === 'string' ? req.body.ip.trim() : '';
+    const reason =
+      typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim()
+        : 'অ্যাডমিন দ্বারা ম্যানুয়াল আইপি লক';
+    if (!ip || ip.length > 80 || /[\s/\\]/.test(ip)) {
+      res.status(400).json({error: 'সঠিক IP ঠিকানা দিন।'});
+      return;
+    }
+    lockIpAddress({ip, reason});
+    res.status(201).json({ok: true});
+  });
+
+  app.delete('/api/admin/security/ip-locks/:ip', requireAdmin, (req, res) => {
+    const ip = decodeURIComponent(String(req.params.ip ?? '')).trim();
+    if (!unlockIpAddress(ip)) {
+      res.status(404).json({error: 'লক করা আইপি পাওয়া যায়নি।'});
+      return;
+    }
+    res.json({ok: true});
+  });
+
+  app.patch('/api/admin/security/alerts/:id/resolve', requireAdmin, (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    resolveSecurityAlert(id);
+    res.json({ok: true});
+  });
+
+  app.delete('/api/admin/security/alerts/:id', requireAdmin, (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    deleteSecurityAlert(id);
     res.json({ok: true});
   });
 
@@ -4641,11 +5135,18 @@ async function startServer(): Promise<void> {
       ['enableActivationKeys', 'enable_activation_keys'],
       ['requireActivationGlobally', 'require_activation_globally'],
       ['maintenanceMode', 'maintenance_mode'],
+      ['requireLoginGate', 'require_login_gate'],
+      ['enforceSingleAccount', 'enforce_single_account'],
+      ['blockVpnProxy', 'block_vpn_proxy'],
     ];
     for (const [bodyKey, settingKey] of boolMap) {
       if (typeof req.body?.[bodyKey] === 'boolean') {
         setSetting(settingKey, String(req.body[bodyKey]));
       }
+    }
+    if (typeof req.body?.maxMultiAccountStrikes === 'number') {
+      const clamped = Math.min(10, Math.max(1, Math.floor(req.body.maxMultiAccountStrikes)));
+      setSetting('max_multi_account_strikes', String(clamped));
     }
     if (typeof req.body?.maxDomainsPerUser === 'number') {
       const clamped = Math.min(50, Math.max(1, Math.floor(req.body.maxDomainsPerUser)));

@@ -1,17 +1,22 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
+  Ban,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
   KeyRound,
+  Lock,
   LogOut,
   Mail,
   Plus,
   RefreshCw,
   Search,
   Shield,
+  ShieldAlert,
   Trash2,
+  Unlock,
   Upload,
   UserX,
   XCircle,
@@ -19,23 +24,29 @@ import {
 import {
   adminAddGlobalDomain,
   adminAddOutlookAccounts,
+  adminBanUser,
   adminClearInboxSessions,
   adminCreateActivationKeys,
   adminDeleteActivationKey,
   adminDeleteCloudflareConfig,
   adminDeleteDomain,
   adminDeleteOutlookAccount,
+  adminDeleteSecurityAlert,
   adminDeleteSubdomain,
   adminDeleteUser,
   adminExportCloudflareEnv,
   adminFetchCloudflareConfig,
+  adminLockIp,
   adminPurgeExpiredOrAllMessages,
   adminResetUserSessions,
+  adminResolveSecurityAlert,
   adminRotateDomainSecret,
   adminSaveCloudflareConfig,
   adminSetActivationKeyStatus,
   adminSetUserDisabled,
   adminToggleDomain,
+  adminUnbanUser,
+  adminUnlockIp,
   adminUpdateOutlookAccess,
   adminUpdateSettings,
   adminUpdateUserActivation,
@@ -45,6 +56,7 @@ import {
   loginAdmin,
   logoutAdmin,
 } from '../api.ts';
+import type {AuthApiError} from '../api.ts';
 import type {
   AdminOutlookAccount,
   AdminOverview,
@@ -54,6 +66,7 @@ import type {
   CloudflareVaultConfig,
 } from '../types.ts';
 import {formatValidityRemaining} from './ActivationKeyModal.tsx';
+import {formatCooldownDuration} from './AuthGatePage.tsx';
 import {
   OUTLOOK_UPLOAD_ACCEPT,
   parseOutlookBulk,
@@ -63,7 +76,7 @@ import {
 const BULK_UPLOAD_CHUNK_SIZE = 50;
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 
-type AdminTab = 'overview' | 'users' | 'outlook' | 'activation' | 'domains' | 'settings';
+type AdminTab = 'overview' | 'security' | 'users' | 'outlook' | 'activation' | 'domains' | 'settings';
 type OutlookVisibility = 'all' | 'selected' | 'admin';
 
 
@@ -148,6 +161,22 @@ const FEATURE_TOGGLES: ToggleItem[] = [
     description: 'চালু করলে সকল ইউজারকে বৈধ অ্যাক্টিভেশন কি ছাড়া ইনবক্স ব্যবহারে বাধা দেওয়া হবে।',
   },
   {
+    key: 'requireLoginGate',
+    title: 'কঠোর লগইন গেট',
+    description: 'চালু থাকলে লগইন ছাড়া কোনো ইউজার সাইটের কোনো ফিচার বা ডেটা দেখতে পাবে না।',
+  },
+  {
+    key: 'enforceSingleAccount',
+    title: '১ ডিভাইস · ১ অ্যাকাউন্ট নীতি',
+    description: 'একই ডিভাইস/আইপি থেকে একাধিক অ্যাকাউন্টের চেষ্টায় নোটিশ এবং সীমা পার হলে উভয় অ্যাকাউন্ট ও আইপি ব্যান।',
+  },
+  {
+    key: 'blockVpnProxy',
+    title: 'VPN / প্রক্সি ব্লক করুন',
+    description: 'চালু থাকলে VPN বা প্রক্সি ব্যবহারকারীরা প্রবেশ করতে পারবে না। বন্ধ করলে সবাই প্রবেশ করতে পারবে।',
+    dangerWhenOn: true,
+  },
+  {
     key: 'maintenanceMode',
     title: 'মেইনটেন্যান্স মোড',
     description: 'চালু করলে সাধারণ ইউজারদের নতুন ইনবক্স তৈরি বন্ধ থাকবে; শুধু এই অ্যাডমিন প্যানেল খোলা থাকবে।',
@@ -197,6 +226,7 @@ export function AdminPanel() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
+  const [adminCooldownSeconds, setAdminCooldownSeconds] = useState(0);
 
   const [tab, setTab] = useState<AdminTab>('overview');
   const [overview, setOverview] = useState<AdminOverview | null>(null);
@@ -204,7 +234,12 @@ export function AdminPanel() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const [userSearch, setUserSearch] = useState('');
-  const [userFilter, setUserFilter] = useState<'all' | 'active' | 'disabled' | 'online'>('all');
+  const [userFilter, setUserFilter] = useState<'all' | 'active' | 'disabled' | 'banned' | 'online'>('all');
+
+  const [manualLockIp, setManualLockIp] = useState('');
+  const [manualLockReason, setManualLockReason] = useState('');
+  const [maxStrikesInput, setMaxStrikesInput] = useState('3');
+  const [securityBusy, setSecurityBusy] = useState(false);
 
   const [newDomain, setNewDomain] = useState('');
   const [domainCfOpen, setDomainCfOpen] = useState(false);
@@ -276,6 +311,7 @@ export function AdminPanel() {
     setMaxSubdomainsInput(String(data.settings.maxSubdomainsPerUser ?? 0));
     setSubdomainTtlInput(String(data.settings.subdomainTtlMinutes ?? 60));
     setRetentionInput(String(data.settings.messageRetentionHours));
+    setMaxStrikesInput(String(data.settings.maxMultiAccountStrikes ?? 3));
   }, []);
 
   useEffect(() => {
@@ -302,8 +338,17 @@ export function AdminPanel() {
     setTimeout(() => setErrorBanner((curr) => (curr === text ? null : curr)), 4000);
   };
 
+  useEffect(() => {
+    if (adminCooldownSeconds <= 0) return;
+    const timer = window.setInterval(() => {
+      setAdminCooldownSeconds((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [adminCooldownSeconds]);
+
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (authBusy || (!status?.needsClaim && adminCooldownSeconds > 0)) return;
     setAuthError(null);
     if (status?.needsClaim && password !== confirmPassword) {
       setAuthError('দুটি পাসওয়ার্ড এক হতে হবে।');
@@ -314,12 +359,17 @@ export function AdminPanel() {
       const res = status?.needsClaim
         ? await claimAdminPassword(password)
         : await loginAdmin(password);
+      setAdminCooldownSeconds(0);
       setAdminToken(res.token);
       setPassword('');
       setConfirmPassword('');
       await loadStatus(res.token);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'লগইন ব্যর্থ হয়েছে।');
+      const authErr = err as AuthApiError;
+      if (authErr.code === 'LOGIN_COOLDOWN' && authErr.retryAfterSeconds && authErr.retryAfterSeconds > 0) {
+        setAdminCooldownSeconds(Math.ceil(authErr.retryAfterSeconds));
+      }
+      setAuthError(authErr.message || 'লগইন ব্যর্থ হয়েছে।');
     } finally {
       setAuthBusy(false);
     }
@@ -738,15 +788,115 @@ export function AdminPanel() {
     }
   };
 
+  const handleBanUser = async (userId: string, username: string) => {
+    if (!adminToken) return;
+    try {
+      await adminBanUser(adminToken, userId, {
+        reason: 'অ্যাডমিন দ্বারা স্থায়ীভাবে ব্যান করা হয়েছে।',
+        lockIp: true,
+      });
+      await loadOverview(adminToken);
+      showNotice(`${username} কে স্থায়ীভাবে ব্যান ও আইপি লক করা হয়েছে।`);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'ব্যান করা যায়নি।');
+    }
+  };
+
+  const handleUnbanUser = async (userId: string, username: string) => {
+    if (!adminToken) return;
+    try {
+      await adminUnbanUser(adminToken, userId);
+      await loadOverview(adminToken);
+      showNotice(`${username} এর ব্যান ও আইপি লক খুলে দেওয়া হয়েছে।`);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'আনব্যান করা যায়নি।');
+    }
+  };
+
+  const handleManualLockIp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminToken || !manualLockIp.trim()) return;
+    setSecurityBusy(true);
+    try {
+      await adminLockIp(adminToken, {
+        ip: manualLockIp.trim(),
+        reason: manualLockReason.trim() || 'অ্যাডমিন দ্বারা ম্যানুয়াল আইপি লক।',
+      });
+      setManualLockIp('');
+      setManualLockReason('');
+      await loadOverview(adminToken);
+      showNotice('আইপি স্থায়ীভাবে লক করা হয়েছে।');
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'আইপি লক করা যায়নি।');
+    } finally {
+      setSecurityBusy(false);
+    }
+  };
+
+  const handleUnlockIp = async (ip: string) => {
+    if (!adminToken) return;
+    try {
+      await adminUnlockIp(adminToken, ip);
+      await loadOverview(adminToken);
+      showNotice(`${ip} আনলক করা হয়েছে।`);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'আইপি আনলক করা যায়নি।');
+    }
+  };
+
+  const handleResolveAlert = async (id: string) => {
+    if (!adminToken) return;
+    try {
+      await adminResolveSecurityAlert(adminToken, id);
+      await loadOverview(adminToken);
+      showNotice('সিকিউরিটি অ্যালার্ট সমাধান হিসেবে চিহ্নিত হয়েছে।');
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'আপডেট করা যায়নি।');
+    }
+  };
+
+  const handleDeleteAlert = async (id: string) => {
+    if (!adminToken) return;
+    try {
+      await adminDeleteSecurityAlert(adminToken, id);
+      await loadOverview(adminToken);
+      showNotice('সিকিউরিটি অ্যালার্ট মুছে ফেলা হয়েছে।');
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'মুছে ফেলা যায়নি।');
+    }
+  };
+
+  const handleSaveMaxStrikes = async () => {
+    if (!adminToken) return;
+    const nextStrikes = Math.max(1, Math.min(10, Number.parseInt(maxStrikesInput, 10) || 3));
+    setSecurityBusy(true);
+    try {
+      await adminUpdateSettings(adminToken, {
+        maxMultiAccountStrikes: nextStrikes,
+      } as Partial<AppFeatures> & {maxMultiAccountStrikes: number});
+      await loadOverview(adminToken);
+      showNotice(`মাল্টি-অ্যাকাউন্ট স্ট্রাইক সীমা ${nextStrikes} নির্ধারণ করা হয়েছে।`);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'স্ট্রাইক সীমা সংরক্ষণ করা যায়নি।');
+    } finally {
+      setSecurityBusy(false);
+    }
+  };
+
   const filteredUsers = useMemo(() => {
     if (!overview) return [];
     const q = userSearch.trim().toLowerCase();
     return overview.users.filter((u) => {
-      if (userFilter === 'active' && u.disabled) return false;
+      if (userFilter === 'active' && (u.disabled || u.banned)) return false;
       if (userFilter === 'disabled' && !u.disabled) return false;
+      if (userFilter === 'banned' && !u.banned) return false;
       if (userFilter === 'online' && !u.online) return false;
       if (!q) return true;
-      return u.username.toLowerCase().includes(q);
+      return (
+        u.username.toLowerCase().includes(q) ||
+        (u.signupIp ?? '').toLowerCase().includes(q) ||
+        (u.lastIp ?? '').toLowerCase().includes(q)
+      );
     });
   }, [overview, userSearch, userFilter]);
 
@@ -815,18 +965,32 @@ export function AdminPanel() {
               </div>
             )}
 
+            {!status.needsClaim && adminCooldownSeconds > 0 && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-200"
+              >
+                <Clock className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span>
+                  নিরাপত্তা লক চালু: <strong>{formatCooldownDuration(adminCooldownSeconds)}</strong> পর আবার চেষ্টা করতে পারবেন।
+                </span>
+              </div>
+            )}
+
             {authError && <p className="text-sm text-red-600 dark:text-red-400">{authError}</p>}
 
             <button
               type="submit"
-              disabled={authBusy}
-              className="h-11 w-full rounded-lg bg-blue-700 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+              disabled={authBusy || (!status.needsClaim && adminCooldownSeconds > 0)}
+              className="h-11 w-full rounded-lg bg-blue-700 text-sm font-semibold text-white hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-60"
             >
               {authBusy
                 ? 'যাচাই হচ্ছে...'
-                : status.needsClaim
-                  ? 'পাসওয়ার্ড সেট করে প্রবেশ করুন'
-                  : 'লগইন করুন'}
+                : !status.needsClaim && adminCooldownSeconds > 0
+                  ? `${formatCooldownDuration(adminCooldownSeconds)} অপেক্ষা করুন`
+                  : status.needsClaim
+                    ? 'পাসওয়ার্ড সেট করে প্রবেশ করুন'
+                    : 'লগইন করুন'}
             </button>
           </form>
         </div>
@@ -883,6 +1047,14 @@ export function AdminPanel() {
             {(
               [
                 {id: 'overview', label: 'ওভারভিউ'},
+                {
+                  id: 'security',
+                  label: `সিকিউরিটি${
+                    (overview.stats.unresolvedAlerts ?? 0) > 0
+                      ? ` (${overview.stats.unresolvedAlerts})`
+                      : ''
+                  }`,
+                },
                 {id: 'users', label: `ইউজার (${overview.stats.totalUsers})`},
                 {id: 'outlook', label: `Outlook (${overview.outlookAccounts.length})`},
                 {id: 'activation', label: `অ্যাক্টিভেশন কি (${overview.activationKeys.length})`},
@@ -964,7 +1136,7 @@ export function AdminPanel() {
 
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 {FEATURE_TOGGLES.map((item) => {
-                  const isOn = overview.settings[item.key];
+                  const isOn = Boolean(overview.settings[item.key]);
                   return (
                     <div
                       key={item.key}
@@ -1008,6 +1180,288 @@ export function AdminPanel() {
           </div>
         )}
 
+        {tab === 'security' && (
+          <div className="mt-6 space-y-6">
+            {/* Security policy switches */}
+            <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ShieldAlert className="h-5 w-5 text-blue-700 dark:text-blue-400" />
+                  <div>
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      নিরাপত্তা নীতি, লগইন গেট ও VPN নিয়ন্ত্রণ
+                    </h2>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      সবকিছুর নিয়ন্ত্রণ আপনার হাতে — যেকোনো সময় চালু বা বন্ধ করুন।
+                    </p>
+                  </div>
+                </div>
+                <div className="font-mono-addr text-xs text-slate-500 dark:text-slate-400">
+                  ব্যানড {overview.stats.bannedUsers ?? 0} · লকড IP {overview.stats.lockedIps ?? 0} · অ্যালার্ট{' '}
+                  {overview.stats.unresolvedAlerts ?? 0}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                {(
+                  [
+                    {
+                      key: 'requireLoginGate',
+                      title: 'কঠোর লগইন গেট',
+                      desc: 'চালু থাকলে লগইন ছাড়া কেউ কিছু দেখতে পাবে না।',
+                      dangerWhenOn: false,
+                    },
+                    {
+                      key: 'enforceSingleAccount',
+                      title: '১ ডিভাইস · ১ অ্যাকাউন্ট',
+                      desc: 'ডুপ্লিকেট একাউন্টে স্ট্রাইক ও অটো-ব্যান চালু থাকে।',
+                      dangerWhenOn: false,
+                    },
+                    {
+                      key: 'blockVpnProxy',
+                      title: 'VPN / প্রক্সি ব্লক',
+                      desc: 'চালু থাকলে VPN/প্রক্সি দিয়ে প্রবেশ বন্ধ থাকবে।',
+                      dangerWhenOn: true,
+                    },
+                  ] as const
+                ).map((item) => {
+                  const isOn = Boolean(overview.settings[item.key]);
+                  return (
+                    <div
+                      key={item.key}
+                      className={`flex items-start justify-between gap-3 rounded-lg border p-3.5 ${
+                        item.dangerWhenOn && isOn
+                          ? 'border-red-300 bg-red-50/70 dark:border-red-900/70 dark:bg-red-950/30'
+                          : 'border-slate-200 bg-slate-50/60 dark:border-slate-800 dark:bg-slate-950/40'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {item.title}
+                        </p>
+                        <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                          {item.desc}
+                        </p>
+                      </div>
+                      <Switch
+                        checked={isOn}
+                        dangerWhenOn={item.dangerWhenOn}
+                        disabled={togglingKey === item.key}
+                        label={item.title}
+                        onClick={() => void handleToggleFeature(item.key, item.title)}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="mt-4 flex flex-wrap items-end gap-3 border-t border-slate-100 pt-4 dark:border-slate-800">
+                <div>
+                  <label
+                    htmlFor="max-strikes-input"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    মাল্টি-অ্যাকাউন্ট স্ট্রাইক সীমা (কতবার পর উভয় আইডি ব্যান)
+                  </label>
+                  <input
+                    id="max-strikes-input"
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={maxStrikesInput}
+                    onChange={(e) => setMaxStrikesInput(e.target.value)}
+                    className="font-mono-addr mt-1 h-9 w-28 rounded-lg border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={securityBusy}
+                  onClick={() => void handleSaveMaxStrikes()}
+                  className="h-9 rounded-lg bg-blue-700 px-4 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+                >
+                  স্ট্রাইক সীমা সংরক্ষণ
+                </button>
+              </div>
+            </section>
+
+            {/* Security alerts feed */}
+            <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+              <h2 className="mb-3 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                সিকিউরিটি অ্যালার্ট ({(overview.securityAlerts ?? []).length})
+              </h2>
+              {(overview.securityAlerts ?? []).length === 0 ? (
+                <p className="py-6 text-center text-xs text-slate-500">
+                  কোনো সিকিউরিটি অ্যালার্ট নেই।
+                </p>
+              ) : (
+                <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {(overview.securityAlerts ?? []).map((alert) => (
+                    <li
+                      key={alert.id}
+                      className={`flex flex-wrap items-start justify-between gap-3 py-3 text-xs ${
+                        alert.resolved ? 'opacity-60' : ''
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <p className="font-semibold text-slate-900 dark:text-slate-100">
+                          <span
+                            className={
+                              alert.severity === 'critical'
+                                ? 'text-red-600 dark:text-red-400'
+                                : 'text-amber-700 dark:text-amber-400'
+                            }
+                          >
+                            {alert.severity === 'critical' ? 'জরুরি' : 'সতর্কতা'}
+                          </span>
+                          {' · '}
+                          <span>{alert.message}</span>
+                        </p>
+                        <p className="font-mono-addr text-[11px] text-slate-500 dark:text-slate-400">
+                          {new Date(alert.createdAt).toLocaleString('en-GB')}
+                          {alert.ip ? ` · IP: ${alert.ip}` : ''}
+                          {alert.username ? ` · ইউজার: ${alert.username}` : ''}
+                          {alert.relatedUsername ? ` · পূর্ববর্তী: ${alert.relatedUsername}` : ''}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {alert.relatedUserId && !alert.resolved && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleUnbanUser(
+                                alert.relatedUserId!,
+                                alert.relatedUsername || 'ইউজার',
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
+                          >
+                            <Unlock className="h-3 w-3" /> আনব্যান
+                          </button>
+                        )}
+                        {!alert.resolved && (
+                          <button
+                            type="button"
+                            onClick={() => void handleResolveAlert(alert.id)}
+                            className="rounded-md border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                          >
+                            সমাধান হয়েছে
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteAlert(alert.id)}
+                          aria-label="অ্যালার্ট মুছুন"
+                          className="flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+
+            {/* Locked IPs + manual lock */}
+            <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+              <h2 className="mb-3 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                লক করা আইপি / ডিভাইস ({(overview.ipLocks ?? []).length})
+              </h2>
+              <form
+                onSubmit={handleManualLockIp}
+                className="mb-4 grid grid-cols-1 gap-2 sm:grid-cols-[200px_1fr_auto]"
+              >
+                <input
+                  type="text"
+                  required
+                  value={manualLockIp}
+                  onChange={(e) => setManualLockIp(e.target.value)}
+                  placeholder="IP ঠিকানা (যেমন 203.0.113.5)"
+                  className="font-mono-addr h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+                <input
+                  type="text"
+                  value={manualLockReason}
+                  onChange={(e) => setManualLockReason(e.target.value)}
+                  placeholder="কারণ (ঐচ্ছিক)"
+                  className="h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+                <button
+                  type="submit"
+                  disabled={securityBusy}
+                  className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-red-700 px-3.5 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60"
+                >
+                  <Lock className="h-3.5 w-3.5" /> IP লক করুন
+                </button>
+              </form>
+
+              {(overview.ipLocks ?? []).length === 0 ? (
+                <p className="py-5 text-center text-xs text-slate-500">
+                  বর্তমানে কোনো আইপি লক করা নেই।
+                </p>
+              ) : (
+                <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {(overview.ipLocks ?? []).map((lock) => (
+                    <li
+                      key={lock.ip}
+                      className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-mono-addr font-semibold text-red-700 dark:text-red-400">
+                          {lock.ip}
+                        </span>
+                        <span className="ml-2 text-slate-600 dark:text-slate-400">
+                          · {lock.reason || 'ব্যানড'}
+                          {lock.relatedUsername ? ` · (${lock.relatedUsername})` : ''}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleUnlockIp(lock.ip)}
+                        className="inline-flex items-center gap-1 rounded-md border border-emerald-300 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300 dark:hover:bg-emerald-950/40"
+                      >
+                        <Unlock className="h-3 w-3" /> আনলক
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+
+            {/* Recent strikes */}
+            <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+              <h2 className="mb-3 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                সাম্প্রতিক মাল্টি-অ্যাকাউন্ট স্ট্রাইক লগ ({(overview.multiAccountStrikes ?? []).length})
+              </h2>
+              {(overview.multiAccountStrikes ?? []).length === 0 ? (
+                <p className="py-5 text-center text-xs text-slate-500">
+                  কোনো ডুপ্লিকেট অ্যাকাউন্ট চেষ্টার রেকর্ড নেই।
+                </p>
+              ) : (
+                <ul className="divide-y divide-slate-100 text-xs dark:divide-slate-800">
+                  {(overview.multiAccountStrikes ?? []).map((st) => (
+                    <li key={st.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                      <div>
+                        <span className="font-mono-addr font-semibold text-amber-700 dark:text-amber-400">
+                          স্ট্রাইক #{st.strikeNumber}
+                        </span>
+                        <span className="mx-2 text-slate-400">·</span>
+                        <span>
+                          বিদ্যমান <strong className="font-mono-addr">{st.existingUsername || '-'}</strong> → চেষ্টা{' '}
+                          <strong className="font-mono-addr">{st.attemptedUsername || '-'}</strong>
+                        </span>
+                      </div>
+                      <span className="font-mono-addr text-[11px] text-slate-500">
+                        IP: {st.ip || '-'} · {new Date(st.createdAt).toLocaleString('en-GB')}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </div>
+        )}
+
         {tab === 'users' && (
           <div className="mt-6 space-y-4">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -1028,6 +1482,7 @@ export function AdminPanel() {
                     {id: 'all', label: `সব (${overview.stats.totalUsers})`},
                     {id: 'active', label: `সক্রিয় (${overview.stats.activeUsers})`},
                     {id: 'online', label: `অনলাইন (${overview.stats.activeLoggedInSessions})`},
+                    {id: 'banned', label: `ব্যানড (${overview.stats.bannedUsers ?? 0})`},
                     {id: 'disabled', label: `স্থগিত (${overview.stats.disabledUsers})`},
                   ] as const
                 ).map((f) => (
@@ -1081,13 +1536,23 @@ export function AdminPanel() {
                               <span className="font-mono-addr font-medium">{u.username}</span>
                               <p className="font-mono-addr text-[11px] text-slate-500">
                                 যোগদান {new Date(u.createdAt).toLocaleDateString('en-GB')}
+                                {(u.lastIp || u.signupIp) ? ` · IP: ${u.lastIp || u.signupIp}` : ''}
                               </p>
                             </div>
                           </div>
                         </td>
                         <td className="px-4 py-3 text-xs">
-                          {u.disabled ? (
-                            <span className="text-red-600 dark:text-red-400">স্থগিত</span>
+                          {u.banned ? (
+                            <div>
+                              <span className="font-semibold text-red-600 dark:text-red-400">ব্যানড</span>
+                              {u.banReason && (
+                                <p className="max-w-[160px] truncate text-[10px] text-slate-500" title={u.banReason}>
+                                  {u.banReason}
+                                </p>
+                              )}
+                            </div>
+                          ) : u.disabled ? (
+                            <span className="text-amber-700 dark:text-amber-400">স্থগিত</span>
                           ) : (
                             <span className="text-emerald-700 dark:text-emerald-400">সক্রিয়</span>
                           )}
@@ -1184,6 +1649,25 @@ export function AdminPanel() {
                         </td>
                         <td className="px-4 py-3 text-right">
                           <div className="inline-flex items-center gap-2">
+                            {u.banned ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleUnbanUser(u.id, u.username)}
+                                title="ব্যান ও আইপি লক খুলুন"
+                                className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50 px-2 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
+                              >
+                                <Unlock className="h-3 w-3" /> আনব্যান
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => void handleBanUser(u.id, u.username)}
+                                title="স্থায়ী ব্যান ও আইপি লক"
+                                className="inline-flex items-center gap-1 rounded-md border border-red-200 px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
+                              >
+                                <Ban className="h-3 w-3" /> ব্যান
+                              </button>
+                            )}
                             {u.online && (
                               <button
                                 type="button"
@@ -2329,7 +2813,7 @@ export function AdminPanel() {
               <h2 className="text-sm font-semibold">সিস্টেম ফিচার সুইচ</h2>
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
                 {FEATURE_TOGGLES.map((item) => {
-                  const isOn = overview.settings[item.key];
+                  const isOn = Boolean(overview.settings[item.key]);
                   return (
                     <div key={item.key} className="flex items-center justify-between gap-4 py-3">
                       <div className="min-w-0">

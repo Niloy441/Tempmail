@@ -167,6 +167,48 @@ db.exec(`
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS ip_locks (
+    ip TEXT PRIMARY KEY,
+    reason TEXT NOT NULL DEFAULT '',
+    device_id TEXT NOT NULL DEFAULT '',
+    related_user_id TEXT,
+    related_username TEXT NOT NULL DEFAULT '',
+    permanent INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS multi_account_strikes (
+    id TEXT PRIMARY KEY,
+    ip TEXT NOT NULL DEFAULT '',
+    device_id TEXT NOT NULL DEFAULT '',
+    existing_user_id TEXT,
+    existing_username TEXT NOT NULL DEFAULT '',
+    attempted_username TEXT NOT NULL DEFAULT '',
+    strike_number INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_strikes_ip ON multi_account_strikes(ip);
+  CREATE INDEX IF NOT EXISTS idx_strikes_device ON multi_account_strikes(device_id);
+
+  CREATE TABLE IF NOT EXISTS security_alerts (
+    id TEXT PRIMARY KEY,
+    type TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'warning',
+    message TEXT NOT NULL,
+    user_id TEXT,
+    username TEXT NOT NULL DEFAULT '',
+    related_user_id TEXT,
+    related_username TEXT NOT NULL DEFAULT '',
+    ip TEXT NOT NULL DEFAULT '',
+    device_id TEXT NOT NULL DEFAULT '',
+    resolved INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_security_alerts_created
+    ON security_alerts(created_at DESC);
 `);
 
 // Safe incremental migrations for pre-existing SQLite databases
@@ -180,6 +222,12 @@ function ensureColumn(table: string, column: string, definition: string): void {
 ensureColumn('users', 'activation_required', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('users', 'activated_until', 'INTEGER');
 ensureColumn('users', 'activated_key_id', 'TEXT');
+ensureColumn('users', 'signup_ip', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('users', 'last_ip', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('users', 'device_id', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('users', 'banned', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('users', 'ban_reason', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('users', 'banned_at', 'INTEGER');
 ensureColumn('custom_domains', 'cf_zone_id', 'TEXT');
 ensureColumn('custom_domains', 'cf_worker_name', 'TEXT');
 ensureColumn('custom_domains', 'cf_auto_status', "TEXT NOT NULL DEFAULT 'ready'");
@@ -193,6 +241,12 @@ export interface UserRow {
   activation_required: number;
   activated_until: number | null;
   activated_key_id: string | null;
+  signup_ip?: string;
+  last_ip?: string;
+  device_id?: string;
+  banned?: number;
+  ban_reason?: string;
+  banned_at?: number | null;
   created_at: number;
 }
 
@@ -425,7 +479,9 @@ const insertUserStmt = db.prepare(
   'INSERT INTO users (id, username, password_hash, role, disabled, activation_required, activated_until, activated_key_id, created_at) VALUES (?, ?, ?, ?, 0, 0, NULL, NULL, ?)',
 );
 const listUsersStmt = db.prepare(
-  `SELECT u.id, u.username, u.role, u.disabled, u.activation_required, u.activated_until, u.activated_key_id, u.created_at,
+  `SELECT u.id, u.username, u.role, u.disabled, u.banned, u.ban_reason, u.banned_at,
+          u.signup_ip, u.last_ip, u.device_id,
+          u.activation_required, u.activated_until, u.activated_key_id, u.created_at,
           COUNT(DISTINCT cd.id) as domain_count,
           COUNT(DISTINCT oa.id) as outlook_count
    FROM users u
@@ -541,6 +597,11 @@ export function listAllUsers(): Array<{
   username: string;
   role: string;
   disabled: boolean;
+  banned: boolean;
+  banReason: string;
+  bannedAt: number | null;
+  signupIp: string;
+  lastIp: string;
   domainCount: number;
   outlookCount: number;
   activationRequired: boolean;
@@ -548,11 +609,16 @@ export function listAllUsers(): Array<{
   isActivated: boolean;
   createdAt: number;
 }> {
-  const rows = listUsersStmt.all() as Array<{
+  const rows = listUsersStmt.all() as unknown as Array<{
     id: string;
     username: string;
     role: string;
     disabled: number;
+    banned?: number;
+    ban_reason?: string;
+    banned_at?: number | null;
+    signup_ip?: string;
+    last_ip?: string;
     activation_required: number;
     activated_until: number | null;
     activated_key_id: string | null;
@@ -565,6 +631,11 @@ export function listAllUsers(): Array<{
     username: r.username,
     role: r.role,
     disabled: r.disabled === 1,
+    banned: r.banned === 1,
+    banReason: r.ban_reason ?? '',
+    bannedAt: r.banned_at ?? null,
+    signupIp: r.signup_ip ?? '',
+    lastIp: r.last_ip ?? '',
     domainCount: Number(r.domain_count ?? 0),
     outlookCount: Number(r.outlook_count ?? 0),
     activationRequired: r.activation_required === 1,
@@ -1486,4 +1557,480 @@ export function purgeExpiredCloudflareSubdomains(): string[] {
 export function adoptGuestSubdomainsForUser(clientId: string, userId: string): void {
   if (!clientId || !userId) return;
   adoptGuestSubdomainsStmt.run(userId, clientId);
+}
+
+// -----------------------------------------------------------------------------
+// Anti-Multi-Account Strikes, Permanent Bans, IP Locks & Security Alerts
+// -----------------------------------------------------------------------------
+
+export interface IpLockRow {
+  ip: string;
+  reason: string;
+  device_id: string;
+  related_user_id: string | null;
+  related_username: string;
+  permanent: number;
+  created_at: number;
+}
+
+export interface SecurityAlertRow {
+  id: string;
+  type: string;
+  severity: string;
+  message: string;
+  user_id: string | null;
+  username: string;
+  related_user_id: string | null;
+  related_username: string;
+  ip: string;
+  device_id: string;
+  resolved: number;
+  created_at: number;
+}
+
+function normalizeTrackIp(rawIp: string): string {
+  const clean = (rawIp ?? '').trim().replace(/^::ffff:/i, '');
+  if (!clean || clean === 'unknown') return '';
+  return clean;
+}
+
+export function setUserSignupMeta(userId: string, ip: string, deviceId: string): void {
+  const cleanIp = normalizeTrackIp(ip);
+  const cleanDev = (deviceId ?? '').trim();
+  db.prepare('UPDATE users SET signup_ip = ?, last_ip = ?, device_id = ? WHERE id = ?').run(
+    cleanIp,
+    cleanIp,
+    cleanDev,
+    userId,
+  );
+}
+
+export function updateUserLastSeenNetwork(userId: string, ip: string, deviceId: string): void {
+  const cleanIp = normalizeTrackIp(ip);
+  const cleanDev = (deviceId ?? '').trim();
+  if (cleanIp && cleanDev) {
+    db.prepare('UPDATE users SET last_ip = ?, device_id = CASE WHEN device_id = \'\' THEN ? ELSE device_id END WHERE id = ?').run(
+      cleanIp,
+      cleanDev,
+      userId,
+    );
+  } else if (cleanIp) {
+    db.prepare('UPDATE users SET last_ip = ? WHERE id = ?').run(cleanIp, userId);
+  } else if (cleanDev) {
+    db.prepare('UPDATE users SET device_id = CASE WHEN device_id = \'\' THEN ? ELSE device_id END WHERE id = ?').run(
+      cleanDev,
+      userId,
+    );
+  }
+}
+
+export function findExistingUserByIpOrDevice(ip: string, deviceId: string): UserRow | null {
+  const cleanIp = normalizeTrackIp(ip);
+  const cleanDev = (deviceId ?? '').trim();
+  if (cleanDev) {
+    const byDev = db
+      .prepare('SELECT * FROM users WHERE device_id = ? ORDER BY created_at ASC LIMIT 1')
+      .get(cleanDev) as UserRow | undefined;
+    if (byDev) return byDev;
+  }
+  if (cleanIp) {
+    const byIp = db
+      .prepare('SELECT * FROM users WHERE signup_ip = ? OR last_ip = ? ORDER BY created_at ASC LIMIT 1')
+      .get(cleanIp, cleanIp) as UserRow | undefined;
+    if (byIp) return byIp;
+  }
+  return null;
+}
+
+export function isIpOrDeviceLocked(ip: string, deviceId: string): IpLockRow | null {
+  const cleanIp = normalizeTrackIp(ip);
+  const cleanDev = (deviceId ?? '').trim();
+  if (cleanIp) {
+    const byIp = db.prepare('SELECT * FROM ip_locks WHERE ip = ? LIMIT 1').get(cleanIp) as
+      | IpLockRow
+      | undefined;
+    if (byIp) return byIp;
+  }
+  if (cleanDev) {
+    const byDev = db
+      .prepare('SELECT * FROM ip_locks WHERE device_id = ? AND device_id != \'\' LIMIT 1')
+      .get(cleanDev) as IpLockRow | undefined;
+    if (byDev) return byDev;
+  }
+  return null;
+}
+
+export function lockIpAddress(params: {
+  ip: string;
+  reason: string;
+  deviceId?: string;
+  relatedUserId?: string | null;
+  relatedUsername?: string;
+}): void {
+  const cleanIp = normalizeTrackIp(params.ip);
+  if (!cleanIp && !params.deviceId?.trim()) return;
+  const keyIp = cleanIp || `dev:${params.deviceId!.trim()}`;
+  db.prepare(
+    `INSERT INTO ip_locks (ip, reason, device_id, related_user_id, related_username, permanent, created_at)
+     VALUES (?, ?, ?, ?, ?, 1, ?)
+     ON CONFLICT(ip) DO UPDATE SET
+       reason = excluded.reason,
+       device_id = CASE WHEN excluded.device_id != '' THEN excluded.device_id ELSE ip_locks.device_id END,
+       related_user_id = COALESCE(excluded.related_user_id, ip_locks.related_user_id),
+       related_username = CASE WHEN excluded.related_username != '' THEN excluded.related_username ELSE ip_locks.related_username END,
+       created_at = excluded.created_at`,
+  ).run(
+    keyIp,
+    params.reason.slice(0, 300),
+    (params.deviceId ?? '').trim(),
+    params.relatedUserId ?? null,
+    (params.relatedUsername ?? '').trim(),
+    Date.now(),
+  );
+}
+
+export function unlockIpAddress(ip: string): boolean {
+  const info = db.prepare('DELETE FROM ip_locks WHERE ip = ?').run(ip.trim());
+  return Number(info.changes) > 0;
+}
+
+export function listIpLocks(): Array<{
+  ip: string;
+  reason: string;
+  deviceId: string;
+  relatedUserId: string | null;
+  relatedUsername: string;
+  permanent: boolean;
+  createdAt: number;
+}> {
+  const rows = db
+    .prepare('SELECT * FROM ip_locks ORDER BY created_at DESC LIMIT 300')
+    .all() as unknown as IpLockRow[];
+  return rows.map((r) => ({
+    ip: r.ip,
+    reason: r.reason,
+    deviceId: r.device_id,
+    relatedUserId: r.related_user_id,
+    relatedUsername: r.related_username,
+    permanent: r.permanent === 1,
+    createdAt: r.created_at,
+  }));
+}
+
+export function countMultiAccountStrikes(ip: string, deviceId: string): number {
+  const cleanIp = normalizeTrackIp(ip);
+  const cleanDev = (deviceId ?? '').trim();
+  if (cleanIp && cleanDev) {
+    const row = db
+      .prepare('SELECT COUNT(*) as total FROM multi_account_strikes WHERE ip = ? OR device_id = ?')
+      .get(cleanIp, cleanDev) as {total: number};
+    return Number(row?.total ?? 0);
+  }
+  if (cleanIp) {
+    const row = db
+      .prepare('SELECT COUNT(*) as total FROM multi_account_strikes WHERE ip = ?')
+      .get(cleanIp) as {total: number};
+    return Number(row?.total ?? 0);
+  }
+  if (cleanDev) {
+    const row = db
+      .prepare('SELECT COUNT(*) as total FROM multi_account_strikes WHERE device_id = ?')
+      .get(cleanDev) as {total: number};
+    return Number(row?.total ?? 0);
+  }
+  return 0;
+}
+
+export function recordMultiAccountStrike(params: {
+  ip: string;
+  deviceId: string;
+  existingUserId: string | null;
+  existingUsername: string;
+  attemptedUsername: string;
+}): number {
+  const cleanIp = normalizeTrackIp(params.ip);
+  const cleanDev = (params.deviceId ?? '').trim();
+  const nextCount = countMultiAccountStrikes(cleanIp, cleanDev) + 1;
+  db.prepare(
+    `INSERT INTO multi_account_strikes (id, ip, device_id, existing_user_id, existing_username, attempted_username, strike_number, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    crypto.randomUUID(),
+    cleanIp,
+    cleanDev,
+    params.existingUserId,
+    params.existingUsername,
+    params.attemptedUsername,
+    nextCount,
+    Date.now(),
+  );
+  return nextCount;
+}
+
+export function clearMultiAccountStrikes(ip: string, deviceId: string): void {
+  const cleanIp = normalizeTrackIp(ip);
+  const cleanDev = (deviceId ?? '').trim();
+  if (cleanIp && cleanDev) {
+    db.prepare('DELETE FROM multi_account_strikes WHERE ip = ? OR device_id = ?').run(cleanIp, cleanDev);
+  } else if (cleanIp) {
+    db.prepare('DELETE FROM multi_account_strikes WHERE ip = ?').run(cleanIp);
+  } else if (cleanDev) {
+    db.prepare('DELETE FROM multi_account_strikes WHERE device_id = ?').run(cleanDev);
+  }
+}
+
+export function banUserPermanently(userId: string, reason: string): boolean {
+  const info = db
+    .prepare('UPDATE users SET disabled = 1, banned = 1, ban_reason = ?, banned_at = ? WHERE id = ?')
+    .run(reason.slice(0, 300), Date.now(), userId);
+  if (Number(info.changes) > 0) {
+    deleteAllSessionsForUser(userId);
+    return true;
+  }
+  return false;
+}
+
+export function unbanUserAndUnlockIp(userId: string): boolean {
+  const user = findUserById(userId);
+  if (!user) return false;
+  db.prepare('UPDATE users SET disabled = 0, banned = 0, ban_reason = \'\', banned_at = NULL WHERE id = ?').run(
+    userId,
+  );
+  const ip1 = normalizeTrackIp(user.signup_ip ?? '');
+  const ip2 = normalizeTrackIp(user.last_ip ?? '');
+  const dev = (user.device_id ?? '').trim();
+  if (ip1) db.prepare('DELETE FROM ip_locks WHERE ip = ?').run(ip1);
+  if (ip2) db.prepare('DELETE FROM ip_locks WHERE ip = ?').run(ip2);
+  if (dev) {
+    db.prepare('DELETE FROM ip_locks WHERE device_id = ?').run(dev);
+    db.prepare('DELETE FROM ip_locks WHERE ip = ?').run(`dev:${dev}`);
+  }
+  db.prepare('DELETE FROM ip_locks WHERE related_user_id = ?').run(userId);
+  if (ip1 || dev) clearMultiAccountStrikes(ip1, dev);
+  if (ip2) clearMultiAccountStrikes(ip2, '');
+  db.prepare('UPDATE security_alerts SET resolved = 1 WHERE user_id = ? OR related_user_id = ?').run(
+    userId,
+    userId,
+  );
+  return true;
+}
+
+export function createSecurityAlert(params: {
+  type: string;
+  severity: 'info' | 'warning' | 'critical';
+  message: string;
+  userId?: string | null;
+  username?: string;
+  relatedUserId?: string | null;
+  relatedUsername?: string;
+  ip?: string;
+  deviceId?: string;
+}): void {
+  db.prepare(
+    `INSERT INTO security_alerts (id, type, severity, message, user_id, username, related_user_id, related_username, ip, device_id, resolved, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+  ).run(
+    crypto.randomUUID(),
+    params.type,
+    params.severity,
+    params.message.slice(0, 500),
+    params.userId ?? null,
+    params.username ?? '',
+    params.relatedUserId ?? null,
+    params.relatedUsername ?? '',
+    normalizeTrackIp(params.ip ?? ''),
+    (params.deviceId ?? '').trim(),
+    Date.now(),
+  );
+}
+
+export function listSecurityAlerts(): Array<{
+  id: string;
+  type: string;
+  severity: string;
+  message: string;
+  userId: string | null;
+  username: string;
+  relatedUserId: string | null;
+  relatedUsername: string;
+  ip: string;
+  deviceId: string;
+  resolved: boolean;
+  createdAt: number;
+}> {
+  const rows = db
+    .prepare('SELECT * FROM security_alerts ORDER BY created_at DESC LIMIT 200')
+    .all() as unknown as SecurityAlertRow[];
+  return rows.map((r) => ({
+    id: r.id,
+    type: r.type,
+    severity: r.severity,
+    message: r.message,
+    userId: r.user_id,
+    username: r.username,
+    relatedUserId: r.related_user_id,
+    relatedUsername: r.related_username,
+    ip: r.ip,
+    deviceId: r.device_id,
+    resolved: r.resolved === 1,
+    createdAt: r.created_at,
+  }));
+}
+
+export function countUnresolvedSecurityAlerts(): number {
+  const row = db
+    .prepare('SELECT COUNT(*) as total FROM security_alerts WHERE resolved = 0')
+    .get() as {total: number};
+  return Number(row?.total ?? 0);
+}
+
+export function resolveSecurityAlert(id: string): boolean {
+  const info = db.prepare('UPDATE security_alerts SET resolved = 1 WHERE id = ?').run(id);
+  return Number(info.changes) > 0;
+}
+
+export function deleteSecurityAlert(id: string): boolean {
+  const info = db.prepare('DELETE FROM security_alerts WHERE id = ?').run(id);
+  return Number(info.changes) > 0;
+}
+
+export function countBannedUsers(): number {
+  const row = db.prepare('SELECT COUNT(*) as total FROM users WHERE banned = 1').get() as {
+    total: number;
+  };
+  return Number(row?.total ?? 0);
+}
+
+export function listRecentMultiAccountStrikes(): Array<{
+  id: string;
+  ip: string;
+  deviceId: string;
+  existingUsername: string;
+  attemptedUsername: string;
+  strikeNumber: number;
+  createdAt: number;
+}> {
+  const rows = db
+    .prepare('SELECT * FROM multi_account_strikes ORDER BY created_at DESC LIMIT 100')
+    .all() as unknown as Array<{
+    id: string;
+    ip: string;
+    device_id: string;
+    existing_username: string;
+    attempted_username: string;
+    strike_number: number;
+    created_at: number;
+  }>;
+  return rows.map((r) => ({
+    id: r.id,
+    ip: r.ip,
+    deviceId: r.device_id,
+    existingUsername: r.existing_username,
+    attemptedUsername: r.attempted_username,
+    strikeNumber: r.strike_number,
+    createdAt: r.created_at,
+  }));
+}
+
+// -----------------------------------------------------------------------------
+// Progressive Login Brute-Force Cooldown (User & Admin)
+// -----------------------------------------------------------------------------
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS login_attempts (
+    attempt_key TEXT PRIMARY KEY,
+    scope TEXT NOT NULL DEFAULT 'user',
+    username TEXT NOT NULL DEFAULT '',
+    ip TEXT NOT NULL DEFAULT '',
+    failed_count INTEGER NOT NULL DEFAULT 0,
+    locked_until INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+  );
+`);
+
+export interface LoginCooldownState {
+  blocked: boolean;
+  retryAfterSeconds: number;
+  failedCount: number;
+  lockedUntil: number;
+}
+
+function computeProgressiveCooldownSeconds(failedCount: number): number {
+  if (failedCount <= 1) return 0;
+  if (failedCount === 2) return 10;
+  if (failedCount === 3) return 30;
+  if (failedCount === 4) return 60;
+  if (failedCount === 5) return 120;
+  if (failedCount === 6) return 300;
+  if (failedCount === 7) return 600;
+  return Math.min(3600, 600 * 2 ** (failedCount - 7));
+}
+
+export function checkLoginCooldown(keys: string[]): LoginCooldownState {
+  const now = Date.now();
+  let worst: LoginCooldownState = {
+    blocked: false,
+    retryAfterSeconds: 0,
+    failedCount: 0,
+    lockedUntil: 0,
+  };
+  for (const key of keys) {
+    const row = db
+      .prepare('SELECT failed_count, locked_until FROM login_attempts WHERE attempt_key = ? LIMIT 1')
+      .get(key) as {failed_count: number; locked_until: number} | undefined;
+    if (!row) continue;
+    if (row.locked_until > now) {
+      const secs = Math.max(1, Math.ceil((row.locked_until - now) / 1000));
+      if (secs > worst.retryAfterSeconds) {
+        worst = {
+          blocked: true,
+          retryAfterSeconds: secs,
+          failedCount: Number(row.failed_count ?? 0),
+          lockedUntil: row.locked_until,
+        };
+      }
+    } else if (Number(row.failed_count ?? 0) > worst.failedCount) {
+      worst.failedCount = Number(row.failed_count ?? 0);
+    }
+  }
+  return worst;
+}
+
+export function recordFailedLoginAttempt(params: {
+  key: string;
+  scope: 'user' | 'admin';
+  username: string;
+  ip: string;
+}): LoginCooldownState {
+  const now = Date.now();
+  const cleanIp = normalizeTrackIp(params.ip);
+  const existing = db
+    .prepare('SELECT failed_count FROM login_attempts WHERE attempt_key = ? LIMIT 1')
+    .get(params.key) as {failed_count: number} | undefined;
+  const nextCount = Number(existing?.failed_count ?? 0) + 1;
+  const cooldownSec = computeProgressiveCooldownSeconds(nextCount);
+  const lockedUntil = cooldownSec > 0 ? now + cooldownSec * 1000 : 0;
+
+  db.prepare(
+    `INSERT INTO login_attempts (attempt_key, scope, username, ip, failed_count, locked_until, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(attempt_key) DO UPDATE SET
+       failed_count = excluded.failed_count,
+       locked_until = excluded.locked_until,
+       updated_at = excluded.updated_at`,
+  ).run(params.key, params.scope, params.username, cleanIp, nextCount, lockedUntil, now);
+
+  return {
+    blocked: cooldownSec > 0,
+    retryAfterSeconds: cooldownSec,
+    failedCount: nextCount,
+    lockedUntil,
+  };
+}
+
+export function resetLoginCooldown(keys: string[]): void {
+  const stmt = db.prepare('DELETE FROM login_attempts WHERE attempt_key = ?');
+  for (const key of keys) {
+    stmt.run(key);
+  }
 }

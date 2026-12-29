@@ -338,7 +338,10 @@ const SPREADSHEET_EXT_RE = /\.(xlsx|xls|xlsm|ods)$/i;
  */
 export async function extractTextFromSpreadsheetBuffer(
   buffer: ArrayBuffer | Uint8Array,
+  options?: {separator?: string; skipHeader?: boolean},
 ): Promise<string> {
+  const separator = options?.separator ?? '\t';
+  const skipHeader = options?.skipHeader ?? false;
   const XLSX = await import('xlsx');
   const data = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
   const workbook = XLSX.read(data, {
@@ -369,20 +372,82 @@ export async function extractTextFromSpreadsheetBuffer(
             .trim(),
         )
         .filter(Boolean);
-      if (cells.length > 0) {
-        lines.push(cells.join('\t'));
+      if (cells.length === 0) continue;
+      const joined = cells.join(separator);
+      if (
+        skipHeader &&
+        !EMAIL_TOKEN_RE.test(joined) &&
+        !UUID_TOKEN_RE.test(joined) &&
+        /(email|e-?mail|mail|account|username)/i.test(joined) &&
+        /(refresh|token|client|secret|pass|pwd|host|imap)/i.test(joined)
+      ) {
+        continue;
       }
+      lines.push(joined);
     }
   }
   return lines.join('\n');
 }
 
-export async function readOutlookUploadFile(file: File): Promise<string> {
+export async function readOutlookUploadFile(
+  file: File,
+  options?: {separator?: string; skipHeader?: boolean},
+): Promise<string> {
   if (SPREADSHEET_EXT_RE.test(file.name)) {
     const buffer = await file.arrayBuffer();
-    return extractTextFromSpreadsheetBuffer(buffer);
+    return extractTextFromSpreadsheetBuffer(buffer, options);
   }
-  return file.text();
+  const text = await file.text();
+  if (!options?.separator || options.separator === '\t') {
+    return text;
+  }
+  // For CSV/TSV/TXT uploads in Get Inbox mode, convert each non-empty row into clean line-by-line pipe format
+  const ext = file.name.toLowerCase();
+  const isDelimitedSheet = /\.(csv|tsv)$/i.test(ext);
+  if (!isDelimitedSheet) return text;
+
+  const out: string[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line
+      .split(ext.endsWith('.tsv') ? /\t+/ : /,(?=(?:[^"]*"[^"]*")*[^"]*$)/)
+      .map(stripWrappingQuotes)
+      .filter(Boolean);
+    if (parts.length === 0) continue;
+    const joined = parts.join(options.separator);
+    if (
+      options.skipHeader &&
+      !EMAIL_TOKEN_RE.test(joined) &&
+      !UUID_TOKEN_RE.test(joined) &&
+      /(email|e-?mail|mail|account|username)/i.test(joined) &&
+      /(refresh|token|client|secret|pass|pwd|host|imap)/i.test(joined)
+    ) {
+      continue;
+    }
+    out.push(joined);
+  }
+  return out.join('\n');
+}
+
+export function normalizeLinesToPipeFormat(rawText: string): string {
+  const out: string[] = [];
+  for (const rawLine of rawText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^[-=*_#]{3,}$/.test(line)) continue;
+    const parts = splitLineFlexibly(line);
+    if (parts.length === 0) continue;
+    if (
+      !EMAIL_TOKEN_RE.test(line) &&
+      !UUID_TOKEN_RE.test(line) &&
+      /(email|e-?mail|mail|account|username)/i.test(line) &&
+      /(refresh|token|client|secret|pass|pwd|host|imap)/i.test(line)
+    ) {
+      continue;
+    }
+    out.push(parts.join('|'));
+  }
+  return out.join('\n');
 }
 
 export type GetInboxAccountItem =

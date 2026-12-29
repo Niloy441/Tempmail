@@ -128,6 +128,56 @@ export interface AppFeatures {
   enableActivationKeys: boolean;
   requireActivationGlobally: boolean;
   maintenanceMode: boolean;
+  requireLoginGate?: boolean;
+  enforceSingleAccount?: boolean;
+  blockVpnProxy?: boolean;
+}
+
+export interface AuthPolicy {
+  requireLoginGate: boolean;
+  allowSignup: boolean;
+  enforceSingleAccount: boolean;
+  blockVpnProxy: boolean;
+  maxStrikes: number;
+  ipLocked: boolean;
+  lockReason: string;
+  vpnBlocked: boolean;
+  vpnReason: string;
+}
+
+export interface AdminIpLock {
+  ip: string;
+  reason: string;
+  deviceId: string;
+  relatedUserId: string | null;
+  relatedUsername: string;
+  permanent: boolean;
+  createdAt: number;
+}
+
+export interface AdminSecurityAlert {
+  id: string;
+  type: string;
+  severity: string;
+  message: string;
+  userId: string | null;
+  username: string;
+  relatedUserId: string | null;
+  relatedUsername: string;
+  ip: string;
+  deviceId: string;
+  resolved: boolean;
+  createdAt: number;
+}
+
+export interface AdminStrikeRecord {
+  id: string;
+  ip: string;
+  deviceId: string;
+  existingUsername: string;
+  attemptedUsername: string;
+  strikeNumber: number;
+  createdAt: number;
 }
 
 export interface AdminOutlookAccount {
@@ -182,12 +232,20 @@ export interface AdminOverview {
     activeCloudflareMessages: number;
     activeGmailConnections: number;
     activeOutlookConnections: number;
+    bannedUsers?: number;
+    lockedIps?: number;
+    unresolvedAlerts?: number;
   };
   users: Array<{
     id: string;
     username: string;
     role: string;
     disabled: boolean;
+    banned?: boolean;
+    banReason?: string;
+    bannedAt?: number | null;
+    signupIp?: string;
+    lastIp?: string;
     domainCount: number;
     outlookCount: number;
     activationRequired: boolean;
@@ -212,6 +270,9 @@ export interface AdminOverview {
   outlookAccounts: AdminOutlookAccount[];
   activationKeys: AdminActivationKey[];
   activationRedemptions: AdminActivationRedemption[];
+  ipLocks?: AdminIpLock[];
+  securityAlerts?: AdminSecurityAlert[];
+  multiAccountStrikes?: AdminStrikeRecord[];
   publicDomains: Array<{
     domain: string;
     blocklistHits: number;
@@ -223,6 +284,7 @@ export interface AdminOverview {
     maxSubdomainsPerUser: number;
     subdomainTtlMinutes: number;
     messageRetentionHours: number;
+    maxMultiAccountStrikes?: number;
     envPasswordActive: boolean;
   };
 }

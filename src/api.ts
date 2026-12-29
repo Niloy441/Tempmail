@@ -3,6 +3,7 @@ import type {
   AdminOverview,
   AdminStatus,
   AppFeatures,
+  AuthPolicy,
   AuthUser,
   CloudflareAutoSetupResult,
   CloudflareSubdomain,
@@ -63,6 +64,39 @@ async function parseError(res: Response): Promise<string> {
     // Fallback below
   }
   return `সার্ভার ত্রুটি (${res.status})`;
+}
+
+async function parseAuthError(res: Response): Promise<AuthApiError> {
+  let message = `সার্ভার ত্রুটি (${res.status})`;
+  let code: string | undefined;
+  let retryAfterSeconds: number | undefined;
+  let strikeCount: number | undefined;
+  let maxStrikes: number | undefined;
+  try {
+    const data = (await res.json()) as {
+      error?: string;
+      code?: string;
+      retryAfterSeconds?: number;
+      strikeCount?: number;
+      maxStrikes?: number;
+    };
+    if (typeof data.error === 'string' && data.error.trim().length > 0) {
+      message = data.error;
+    }
+    if (typeof data.code === 'string') code = data.code;
+    if (typeof data.retryAfterSeconds === 'number') retryAfterSeconds = data.retryAfterSeconds;
+    if (typeof data.strikeCount === 'number') strikeCount = data.strikeCount;
+    if (typeof data.maxStrikes === 'number') maxStrikes = data.maxStrikes;
+  } catch {
+    // fallback message
+  }
+  const err = new Error(message) as AuthApiError;
+  err.status = res.status;
+  if (code) err.code = code;
+  if (retryAfterSeconds !== undefined) err.retryAfterSeconds = retryAfterSeconds;
+  if (strikeCount !== undefined) err.strikeCount = strikeCount;
+  if (maxStrikes !== undefined) err.maxStrikes = maxStrikes;
+  return err;
 }
 
 export async function fetchDomains(userToken?: string | null): Promise<{
@@ -382,7 +416,7 @@ export async function signupUser(
     credentials: 'include',
     body: JSON.stringify({username, password}),
   });
-  if (!res.ok) throw new Error(await parseError(res));
+  if (!res.ok) throw await parseAuthError(res);
   return (await res.json()) as {token: string; user: AuthUser};
 }
 
@@ -396,7 +430,7 @@ export async function loginUser(
     credentials: 'include',
     body: JSON.stringify({username, password}),
   });
-  if (!res.ok) throw new Error(await parseError(res));
+  if (!res.ok) throw await parseAuthError(res);
   return (await res.json()) as {token: string; user: AuthUser};
 }
 
@@ -601,7 +635,7 @@ export async function loginAdmin(password: string): Promise<{ok: boolean; token:
     headers: {'Content-Type': 'application/json', Accept: 'application/json'},
     body: JSON.stringify({password}),
   });
-  if (!res.ok) throw new Error(await parseError(res));
+  if (!res.ok) throw await parseAuthError(res);
   return (await res.json()) as {ok: boolean; token: string};
 }
 
@@ -893,6 +927,106 @@ export async function adminResetUserSessions(adminToken: string, userId: string)
 export async function adminClearInboxSessions(adminToken: string): Promise<void> {
   const res = await fetch('/api/admin/sessions/clear', {
     method: 'POST',
+    headers: {'X-Admin-Token': adminToken, Accept: 'application/json'},
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+}
+
+export async function fetchAuthPolicy(): Promise<AuthPolicy> {
+  const res = await fetch('/api/auth/policy', {
+    headers: buildClientHeaders({Accept: 'application/json'}),
+    credentials: 'include',
+  });
+  if (!res.ok) {
+    return {
+      requireLoginGate: true,
+      allowSignup: true,
+      enforceSingleAccount: true,
+      blockVpnProxy: false,
+      maxStrikes: 3,
+      ipLocked: false,
+      lockReason: '',
+      vpnBlocked: false,
+      vpnReason: '',
+    };
+  }
+  return (await res.json()) as AuthPolicy;
+}
+
+export interface AuthApiError extends Error {
+  status?: number;
+  code?: string;
+  retryAfterSeconds?: number;
+  strikeCount?: number;
+  maxStrikes?: number;
+}
+
+export async function adminBanUser(
+  adminToken: string,
+  userId: string,
+  payload: {reason?: string; lockIp?: boolean},
+): Promise<void> {
+  const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}/ban`, {
+    method: 'POST',
+    headers: {
+      'X-Admin-Token': adminToken,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+}
+
+export async function adminUnbanUser(adminToken: string, userId: string): Promise<void> {
+  const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}/unban`, {
+    method: 'POST',
+    headers: {'X-Admin-Token': adminToken, Accept: 'application/json'},
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+}
+
+export async function adminLockIp(
+  adminToken: string,
+  payload: {ip: string; reason?: string},
+): Promise<void> {
+  const res = await fetch('/api/admin/security/ip-locks', {
+    method: 'POST',
+    headers: {
+      'X-Admin-Token': adminToken,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+}
+
+export async function adminUnlockIp(adminToken: string, ip: string): Promise<void> {
+  const res = await fetch(`/api/admin/security/ip-locks/${encodeURIComponent(ip)}`, {
+    method: 'DELETE',
+    headers: {'X-Admin-Token': adminToken, Accept: 'application/json'},
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+}
+
+export async function adminResolveSecurityAlert(
+  adminToken: string,
+  id: string,
+): Promise<void> {
+  const res = await fetch(`/api/admin/security/alerts/${encodeURIComponent(id)}/resolve`, {
+    method: 'PATCH',
+    headers: {'X-Admin-Token': adminToken, Accept: 'application/json'},
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+}
+
+export async function adminDeleteSecurityAlert(
+  adminToken: string,
+  id: string,
+): Promise<void> {
+  const res = await fetch(`/api/admin/security/alerts/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
     headers: {'X-Admin-Token': adminToken, Accept: 'application/json'},
   });
   if (!res.ok) throw new Error(await parseError(res));
