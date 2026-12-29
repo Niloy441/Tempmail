@@ -1,11 +1,12 @@
 {
-  "projectId": "gen-lang-client-0971192954",
-  "appId": "1:396072134694:web:32b313a3f3e3785aef5ee7",
-  "apiKey": "AIzaSyBamew9DEQZ5BHIc1pBFabOQI-TC8e-y7s",
-  "authDomain": "gen-lang-client-0971192954.firebaseapp.com",
-  "storageBucket": "gen-lang-client-0971192954.firebasestorage.app",
-  "messagingSenderId": "396072134694",
+  "projectId": "dub-ship-1tpdm",
+  "appId": "1:845134986169:web:05838f3c18e053cd8a1468",
+  "apiKey": "AIzaSyC9R1KMazGr40Oabv9c96_WIhoPWl0J-HU",
+  "authDomain": "dub-ship-1tpdm.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-bartadrop-da0c7ff4-66b9-4e7f-8715-40be0d0a3ded",
+  "storageBucket": "dub-ship-1tpdm.firebasestorage.app",
+  "messagingSenderId": "845134986169",
   "measurementId": "",
-  "oAuthClientId": "396072134694-aa1kep31ss1mnk7sicdvnn9rc3bok5su.apps.googleusercontent.com",
+  "oAuthClientId": "845134986169-152mpqp20avtgou8fe7opqv6sil755lu.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }

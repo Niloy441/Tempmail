@@ -15,6 +15,8 @@ export interface OutlookAccount {
   accessTokenExpiresAt: number;
   mode: OutlookAuthMode | null;
   addedAt: number;
+  isAdminManaged?: boolean;
+  visibility?: 'owner' | 'all' | 'selected' | 'admin';
 }
 
 export interface OutlookPublicAccount {
@@ -23,6 +25,8 @@ export interface OutlookPublicAccount {
   baseUser: string;
   domain: string;
   mode: OutlookAuthMode | null;
+  isAdminManaged?: boolean;
+  visibility?: 'owner' | 'all' | 'selected' | 'admin';
 }
 
 export interface ParsedEmailDetail {
@@ -56,6 +60,7 @@ export interface OutlookHelpers {
     plainText: string;
     htmlBody: string;
   }) => string;
+  onTokensUpdated?: (account: OutlookAccount) => void;
 }
 
 const MS_TOKEN_ENDPOINTS = [
@@ -79,6 +84,8 @@ export function toPublicOutlookAccount(acc: OutlookAccount): OutlookPublicAccoun
     baseUser: acc.baseUser,
     domain: acc.domain,
     mode: acc.mode,
+    ...(acc.isAdminManaged !== undefined ? {isAdminManaged: acc.isAdminManaged} : {}),
+    ...(acc.visibility ? {visibility: acc.visibility} : {}),
   };
 }
 
@@ -367,6 +374,7 @@ export async function verifyAndSyncOutlookAccount(
     const graphRes = await fetchViaGraph(account, initial.accessToken, helpers);
     if (graphRes.ok) {
       account.mode = 'graph';
+      helpers.onTokensUpdated?.(account);
       return graphRes.details;
     }
   }
@@ -381,6 +389,7 @@ export async function verifyAndSyncOutlookAccount(
   try {
     const details = await fetchViaImap(account, imapToken, helpers);
     account.mode = 'imap';
+    helpers.onTokensUpdated?.(account);
     return details;
   } catch {
     throw new Error(

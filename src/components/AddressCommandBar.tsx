@@ -193,6 +193,7 @@ export function AddressCommandBar({
                           className="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100"
                         >
                           {acc.email}
+                          {acc.isAdminManaged ? ' (অ্যাডমিন প্রদত্ত)' : ''}
                         </option>
                       ))}
                     </optgroup>

@@ -9,7 +9,7 @@
 3. **`render.yaml` অটো-ডিটেক্ট হবে** (অথবা ম্যানুয়ালি নিচের মানগুলো দিন):
    - **Runtime**: `Node`
    - **Plan**: `Free`
-   - **Build Command**: `npm install --include=dev && npm run build`
+   - **Build Command**: `npm install --include=dev --legacy-peer-deps && npm run build`
    - **Start Command**: `npm run start:render`
    - **Health Check Path**: `/api/health`
 4. **Environment Variables** (Render Dashboard → Environment):

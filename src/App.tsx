@@ -8,6 +8,8 @@ import {
   deleteInbox,
   deleteMessage,
   downloadMessageEml,
+  fetchActivationStatus,
+  fetchCurrentUser,
   fetchDomains,
   fetchMessageDetail,
   logoutUser,
@@ -19,9 +21,11 @@ import {
   rotateOutlookAlias,
   selectGmailAccount,
   selectOutlookAccount,
+  syncViewerOutlookAccounts,
   updateDomain,
   updateUsername,
 } from './api.ts';
+import {ActivationKeyModal} from './components/ActivationKeyModal.tsx';
 import {AddressCommandBar} from './components/AddressCommandBar.tsx';
 import {AdminPanel} from './components/AdminPanel.tsx';
 import {AuthModal} from './components/AuthModal.tsx';
@@ -32,12 +36,14 @@ import {InfoSection} from './components/InfoSection.tsx';
 import {MessageList} from './components/MessageList.tsx';
 import {MessageReader} from './components/MessageReader.tsx';
 import type {
+  ActivationStatus,
   AppFeatures,
   AuthUser,
   DomainOption,
   EmailDetail,
   EmailSummary,
   GmailAccountSummary,
+  InboxSnapshot,
   OutlookAccountSummary,
   ServerStreamEvent,
   StreamConnectionState,
@@ -62,6 +68,8 @@ const DEFAULT_FEATURES: AppFeatures = {
   enableCloudflareUserDomains: true,
   enableCloudflareWebhook: true,
   enableCustomAddress: true,
+  enableActivationKeys: false,
+  requireActivationGlobally: false,
   maintenanceMode: false,
 };
 
@@ -109,10 +117,15 @@ function MainInboxApp() {
   const [apiKeyProvider, setApiKeyProvider] = useState<string | null>(null);
   const [features, setFeatures] = useState<AppFeatures>(DEFAULT_FEATURES);
 
-  // Ephemeral auth & inbox session tokens kept strictly in JS memory
+  // User auth state restored from persistent cookie + kept in JS memory
   const [userToken, setUserToken] = useState<string | null>(null);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authInitialMode, setAuthInitialMode] = useState<'login' | 'signup'>('login');
+
+  // Activation Key state controlled by admin global switch & per-user requirement
+  const [activationStatus, setActivationStatus] = useState<ActivationStatus | null>(null);
+  const [activationModalOpen, setActivationModalOpen] = useState(false);
 
   const [token, setToken] = useState<string | null>(null);
   const [providerId, setProviderId] = useState<string>('');
@@ -191,6 +204,29 @@ function MainInboxApp() {
     toastTimerRef.current = setTimeout(() => setToast(null), 3400);
   }, []);
 
+  const applySnapshot = useCallback((snapshot: InboxSnapshot) => {
+    setEmailAddress(snapshot.emailAddress);
+    setEmailUser(snapshot.emailUser);
+    setDomain(snapshot.domain);
+    setExpiresAt(snapshot.expiresAt);
+    setMessages(snapshot.messages);
+    if (snapshot.providerId !== undefined) {
+      setProviderId(snapshot.providerId ?? '');
+    }
+    if (Array.isArray(snapshot.outlookAccounts)) {
+      setOutlookAccounts(snapshot.outlookAccounts);
+    }
+    if (snapshot.activeOutlookId !== undefined) {
+      setActiveOutlookId(snapshot.activeOutlookId ?? null);
+    }
+    if (Array.isArray(snapshot.gmailAccounts)) {
+      setGmailAccounts(snapshot.gmailAccounts);
+    }
+    if (snapshot.activeGmailId !== undefined) {
+      setActiveGmailId(snapshot.activeGmailId ?? null);
+    }
+  }, []);
+
   const refreshDomainCatalog = useCallback(async (tok?: string | null) => {
     try {
       const info = await fetchDomains(tok);
@@ -199,6 +235,16 @@ function MainInboxApp() {
       setApiKeyProvider(info.apiKeyConfigured ? (info.apiKeyProvider ?? 'API') : null);
       if (info.features) setFeatures(info.features);
       return info;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const refreshActivation = useCallback(async (tok?: string | null) => {
+    try {
+      const status = await fetchActivationStatus(tok);
+      setActivationStatus(status);
+      return status;
     } catch {
       return null;
     }
@@ -213,18 +259,9 @@ function MainInboxApp() {
       setDetailError(null);
       setCopied(false);
       try {
-        const session = await createInbox(options, tokOverride ?? userToken);
+        const session = await createInbox(options, tokOverride !== undefined ? tokOverride : userToken);
         setToken(session.token);
-        setProviderId(session.providerId ?? '');
-        setEmailAddress(session.emailAddress);
-        setEmailUser(session.emailUser);
-        setDomain(session.domain);
-        setExpiresAt(session.expiresAt);
-        setMessages(session.messages);
-        setOutlookAccounts(session.outlookAccounts ?? []);
-        setActiveOutlookId(session.activeOutlookId ?? null);
-        setGmailAccounts(session.gmailAccounts ?? []);
-        setActiveGmailId(session.activeGmailId ?? null);
+        applySnapshot(session);
       } catch (err) {
         const msg =
           err instanceof Error ? err.message : 'নতুন ইমেইল ঠিকানা তৈরি করা যায়নি।';
@@ -235,22 +272,32 @@ function MainInboxApp() {
         setLoadingInit(false);
       }
     },
-    [showToast, userToken],
+    [applySnapshot, showToast, userToken],
   );
 
+  // Restore user session, domains, activation status, and persistent Outlook accounts on initial load
   useEffect(() => {
     if (initialBootRef.current) return;
     initialBootRef.current = true;
     void (async () => {
-      const info = await refreshDomainCatalog(null);
+      const existingAuth = await fetchCurrentUser();
+      const bootUserToken = existingAuth?.token ?? null;
+      if (existingAuth) {
+        setUserToken(existingAuth.token);
+        setAuthUser(existingAuth.user);
+      }
+      const [info] = await Promise.all([
+        refreshDomainCatalog(bootUserToken),
+        refreshActivation(bootUserToken),
+      ]);
       if (info?.features?.maintenanceMode) {
         setFatalError('সাইটটি বর্তমানে মেইনটেন্যান্সে আছে। কিছুক্ষণ পর আবার চেষ্টা করুন।');
         setLoadingInit(false);
         return;
       }
-      await applyNewInbox(undefined, null);
+      await applyNewInbox(undefined, bootUserToken);
     })();
-  }, [applyNewInbox, refreshDomainCatalog]);
+  }, [applyNewInbox, refreshActivation, refreshDomainCatalog]);
 
   useEffect(() => {
     if (!expiresAt) return;
@@ -270,26 +317,7 @@ function MainInboxApp() {
         switch (event.type) {
           case 'init':
           case 'session:updated':
-            setEmailAddress(event.payload.emailAddress);
-            setEmailUser(event.payload.emailUser);
-            setDomain(event.payload.domain);
-            setExpiresAt(event.payload.expiresAt);
-            setMessages(event.payload.messages);
-            if (event.payload.providerId !== undefined) {
-              setProviderId(event.payload.providerId ?? '');
-            }
-            if (Array.isArray(event.payload.outlookAccounts)) {
-              setOutlookAccounts(event.payload.outlookAccounts);
-            }
-            if (event.payload.activeOutlookId !== undefined) {
-              setActiveOutlookId(event.payload.activeOutlookId ?? null);
-            }
-            if (Array.isArray(event.payload.gmailAccounts)) {
-              setGmailAccounts(event.payload.gmailAccounts);
-            }
-            if (event.payload.activeGmailId !== undefined) {
-              setActiveGmailId(event.payload.activeGmailId ?? null);
-            }
+            applySnapshot(event.payload);
             break;
           case 'inbox:synced':
             setExpiresAt(event.payload.expiresAt);
@@ -345,7 +373,7 @@ function MainInboxApp() {
       },
     });
     return disconnect;
-  }, [token, showToast, applyNewInbox, domain]);
+  }, [token, showToast, applyNewInbox, applySnapshot, domain]);
 
   const handleCopyAddress = useCallback(async () => {
     if (!emailAddress) return;
@@ -373,20 +401,15 @@ function MainInboxApp() {
     if (!token || refreshing) return;
     setRefreshing(true);
     try {
-      const snapshot = await refreshInbox(token);
-      setEmailAddress(snapshot.emailAddress);
-      setEmailUser(snapshot.emailUser);
-      setDomain(snapshot.domain);
-      setExpiresAt(snapshot.expiresAt);
-      setMessages(snapshot.messages);
-      if (snapshot.providerId) setProviderId(snapshot.providerId);
+      const snapshot = await refreshInbox(token, userToken);
+      applySnapshot(snapshot);
       showToast('success', 'ইনবক্স আপডেট করা হয়েছে।');
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : 'ইনবক্স আপডেট করা যায়নি।');
     } finally {
       setRefreshing(false);
     }
-  }, [token, refreshing, showToast]);
+  }, [token, userToken, refreshing, applySnapshot, showToast]);
 
   const handleNewInbox = useCallback(() => {
     if (creating) return;
@@ -394,10 +417,7 @@ function MainInboxApp() {
       setCreating(true);
       void rotateGmailAlias(token, activeGmailId)
         .then((snapshot) => {
-          setEmailAddress(snapshot.emailAddress);
-          setEmailUser(snapshot.emailUser);
-          setDomain(snapshot.domain);
-          setExpiresAt(snapshot.expiresAt);
+          applySnapshot(snapshot);
           setCopied(false);
           showToast('success', `নতুন Gmail +এলিয়াস তৈরি হয়েছে: ${snapshot.emailAddress}`);
         })
@@ -411,10 +431,7 @@ function MainInboxApp() {
       setCreating(true);
       void rotateOutlookAlias(token, activeOutlookId)
         .then((snapshot) => {
-          setEmailAddress(snapshot.emailAddress);
-          setEmailUser(snapshot.emailUser);
-          setDomain(snapshot.domain);
-          setExpiresAt(snapshot.expiresAt);
+          applySnapshot(snapshot);
           setCopied(false);
           showToast('success', `নতুন Outlook +এলিয়াস তৈরি হয়েছে: ${snapshot.emailAddress}`);
         })
@@ -427,7 +444,7 @@ function MainInboxApp() {
     void applyNewInbox({avoidDomain: domain}).then(() => {
       showToast('success', 'নতুন ফ্রেশ ইমেইল ঠিকানা তৈরি হয়েছে।');
     });
-  }, [creating, token, activeGmailId, activeOutlookId, domain, applyNewInbox, showToast]);
+  }, [creating, token, activeGmailId, activeOutlookId, domain, applySnapshot, applyNewInbox, showToast]);
 
   const handleDeleteInbox = useCallback(async () => {
     if (deletingInbox) return;
@@ -450,14 +467,7 @@ function MainInboxApp() {
       setCopied(false);
       try {
         const snapshot = await openInboxByDomainOrEmail(token, rawInput);
-        setEmailAddress(snapshot.emailAddress);
-        setEmailUser(snapshot.emailUser);
-        setDomain(snapshot.domain);
-        setExpiresAt(snapshot.expiresAt);
-        setMessages(snapshot.messages);
-        setProviderId(snapshot.providerId ?? '');
-        setActiveOutlookId(snapshot.activeOutlookId ?? null);
-        setActiveGmailId(snapshot.activeGmailId ?? null);
+        applySnapshot(snapshot);
         showToast('success', `ইনবক্স চালু: ${snapshot.emailAddress}`);
       } catch (err) {
         const typedErr = err as Error & {code?: string; domain?: string};
@@ -474,7 +484,7 @@ function MainInboxApp() {
         setSwitchingDomain(false);
       }
     },
-    [token, showToast],
+    [token, applySnapshot, showToast],
   );
 
   const handleDomainChange = useCallback(
@@ -489,14 +499,7 @@ function MainInboxApp() {
         setCopied(false);
         try {
           const snapshot = await selectGmailAccount(token, targetId);
-          setEmailAddress(snapshot.emailAddress);
-          setEmailUser(snapshot.emailUser);
-          setDomain(snapshot.domain);
-          setExpiresAt(snapshot.expiresAt);
-          setMessages(snapshot.messages);
-          setProviderId(snapshot.providerId ?? 'gmail');
-          setGmailAccounts(snapshot.gmailAccounts ?? []);
-          setActiveGmailId(snapshot.activeGmailId ?? targetId);
+          applySnapshot(snapshot);
           setActiveOutlookId(null);
           showToast('success', `Gmail +এলিয়াস চালু: ${snapshot.emailAddress}`);
         } catch (err) {
@@ -515,15 +518,8 @@ function MainInboxApp() {
         setSelectedDetail(null);
         setCopied(false);
         try {
-          const snapshot = await selectOutlookAccount(token, targetId);
-          setEmailAddress(snapshot.emailAddress);
-          setEmailUser(snapshot.emailUser);
-          setDomain(snapshot.domain);
-          setExpiresAt(snapshot.expiresAt);
-          setMessages(snapshot.messages);
-          setProviderId(snapshot.providerId ?? 'outlook');
-          setOutlookAccounts(snapshot.outlookAccounts ?? []);
-          setActiveOutlookId(snapshot.activeOutlookId ?? targetId);
+          const snapshot = await selectOutlookAccount(token, targetId, userToken);
+          applySnapshot(snapshot);
           setActiveGmailId(null);
           showToast('success', `Outlook +এলিয়াস চালু: ${snapshot.emailAddress}`);
         } catch (err) {
@@ -541,16 +537,7 @@ function MainInboxApp() {
       setCopied(false);
       try {
         const snapshot = await updateDomain(token, nextValue, userToken);
-        setEmailAddress(snapshot.emailAddress);
-        setEmailUser(snapshot.emailUser);
-        setDomain(snapshot.domain);
-        setExpiresAt(snapshot.expiresAt);
-        setMessages(snapshot.messages);
-        setProviderId(snapshot.providerId ?? '');
-        setActiveOutlookId(snapshot.activeOutlookId ?? null);
-        setActiveGmailId(snapshot.activeGmailId ?? null);
-        if (snapshot.outlookAccounts) setOutlookAccounts(snapshot.outlookAccounts);
-        if (snapshot.gmailAccounts) setGmailAccounts(snapshot.gmailAccounts);
+        applySnapshot(snapshot);
         showToast('success', `নতুন ঠিকানা চালু: ${snapshot.emailAddress}`);
       } catch (err) {
         showToast('error', err instanceof Error ? err.message : 'ডোমেন পরিবর্তন করা যায়নি।');
@@ -558,7 +545,7 @@ function MainInboxApp() {
         setSwitchingDomain(false);
       }
     },
-    [token, domain, activeOutlookId, activeGmailId, userToken, showToast],
+    [token, domain, activeOutlookId, activeGmailId, userToken, applySnapshot, showToast],
   );
 
   const handleAddOutlookEntries = useCallback(
@@ -570,15 +557,8 @@ function MainInboxApp() {
       let lastError: string | null = null;
       for (const entry of entries) {
         try {
-          const snapshot = await addOutlookAccount(token, entry);
-          setEmailAddress(snapshot.emailAddress);
-          setEmailUser(snapshot.emailUser);
-          setDomain(snapshot.domain);
-          setExpiresAt(snapshot.expiresAt);
-          setMessages(snapshot.messages);
-          setProviderId(snapshot.providerId ?? 'outlook');
-          setOutlookAccounts(snapshot.outlookAccounts ?? []);
-          setActiveOutlookId(snapshot.activeOutlookId ?? null);
+          const snapshot = await addOutlookAccount(token, entry, userToken);
+          applySnapshot(snapshot);
           setActiveGmailId(null);
           setSelectedId(null);
           setSelectedDetail(null);
@@ -590,12 +570,12 @@ function MainInboxApp() {
       }
       setConnectionsSaving(false);
       if (addedCount > 0) {
-        showToast('success', `${addedCount}টি Outlook অ্যাকাউন্ট যুক্ত হয়েছে।`);
+        showToast('success', `${addedCount}টি Outlook অ্যাকাউন্ট স্থায়ীভাবে সংরক্ষিত হয়েছে।`);
         if (!lastError) setConnectionsOpen(false);
       }
       if (lastError) setConnectionsError(lastError);
     },
-    [token, showToast],
+    [token, userToken, applySnapshot, showToast],
   );
 
   const handleAddGmailEntries = useCallback(
@@ -615,14 +595,7 @@ function MainInboxApp() {
       for (const entry of entries) {
         try {
           const snapshot = await addGmailAccount(token, entry);
-          setEmailAddress(snapshot.emailAddress);
-          setEmailUser(snapshot.emailUser);
-          setDomain(snapshot.domain);
-          setExpiresAt(snapshot.expiresAt);
-          setMessages(snapshot.messages);
-          setProviderId(snapshot.providerId ?? 'gmail');
-          setGmailAccounts(snapshot.gmailAccounts ?? []);
-          setActiveGmailId(snapshot.activeGmailId ?? null);
+          applySnapshot(snapshot);
           setActiveOutlookId(null);
           setSelectedId(null);
           setSelectedDetail(null);
@@ -639,30 +612,23 @@ function MainInboxApp() {
       }
       if (lastError) setConnectionsError(lastError);
     },
-    [token, showToast],
+    [token, applySnapshot, showToast],
   );
 
   const handleRemoveOutlook = useCallback(
     async (accountId: string) => {
       if (!token) return;
       try {
-        const snapshot = await removeOutlookAccount(token, accountId);
-        setEmailAddress(snapshot.emailAddress);
-        setEmailUser(snapshot.emailUser);
-        setDomain(snapshot.domain);
-        setExpiresAt(snapshot.expiresAt);
-        setMessages(snapshot.messages);
-        setProviderId(snapshot.providerId ?? '');
-        setOutlookAccounts(snapshot.outlookAccounts ?? []);
-        setActiveOutlookId(snapshot.activeOutlookId ?? null);
+        const snapshot = await removeOutlookAccount(token, accountId, userToken);
+        applySnapshot(snapshot);
         setSelectedId(null);
         setSelectedDetail(null);
-        showToast('info', 'Outlook অ্যাকাউন্টটি সেশন থেকে সরানো হয়েছে।');
+        showToast('info', 'Outlook অ্যাকাউন্টটি স্থায়ীভাবে মুছে ফেলা হয়েছে।');
       } catch (err) {
         showToast('error', err instanceof Error ? err.message : 'অ্যাকাউন্ট সরানো যায়নি।');
       }
     },
-    [token, showToast],
+    [token, userToken, applySnapshot, showToast],
   );
 
   const handleRemoveGmail = useCallback(
@@ -670,14 +636,7 @@ function MainInboxApp() {
       if (!token) return;
       try {
         const snapshot = await removeGmailAccount(token, accountId);
-        setEmailAddress(snapshot.emailAddress);
-        setEmailUser(snapshot.emailUser);
-        setDomain(snapshot.domain);
-        setExpiresAt(snapshot.expiresAt);
-        setMessages(snapshot.messages);
-        setProviderId(snapshot.providerId ?? '');
-        setGmailAccounts(snapshot.gmailAccounts ?? []);
-        setActiveGmailId(snapshot.activeGmailId ?? null);
+        applySnapshot(snapshot);
         setSelectedId(null);
         setSelectedDetail(null);
         showToast('info', 'Gmail অ্যাকাউন্টটি সেশন থেকে সরানো হয়েছে।');
@@ -685,7 +644,7 @@ function MainInboxApp() {
         showToast('error', err instanceof Error ? err.message : 'অ্যাকাউন্ট সরানো যায়নি।');
       }
     },
-    [token, showToast],
+    [token, applySnapshot, showToast],
   );
 
   const handleSaveCustomAddress = useCallback(
@@ -695,12 +654,7 @@ function MainInboxApp() {
       setCustomError(null);
       try {
         const snapshot = await updateUsername(token, username, nextDomain, userToken);
-        setEmailAddress(snapshot.emailAddress);
-        setEmailUser(snapshot.emailUser);
-        setDomain(snapshot.domain);
-        setExpiresAt(snapshot.expiresAt);
-        setMessages(snapshot.messages);
-        setProviderId(snapshot.providerId ?? '');
+        applySnapshot(snapshot);
         setSelectedId(null);
         setSelectedDetail(null);
         setCopied(false);
@@ -714,7 +668,7 @@ function MainInboxApp() {
         setCustomSaving(false);
       }
     },
-    [token, userToken, showToast],
+    [token, userToken, applySnapshot, showToast],
   );
 
   const handleSelectMessage = useCallback(
@@ -774,14 +728,25 @@ function MainInboxApp() {
     [token, showToast],
   );
 
+  const handleOpenAuth = useCallback((mode: 'login' | 'signup') => {
+    setAuthInitialMode(mode);
+    setAuthModalOpen(true);
+  }, []);
+
   const handleAuthenticated = useCallback(
     (nextToken: string, nextUser: AuthUser) => {
       setUserToken(nextToken);
       setAuthUser(nextUser);
       showToast('success', `স্বাগতম, ${nextUser.username}!`);
       void refreshDomainCatalog(nextToken);
+      void refreshActivation(nextToken);
+      if (token) {
+        void syncViewerOutlookAccounts(token, nextToken)
+          .then((snapshot) => applySnapshot(snapshot))
+          .catch(() => undefined);
+      }
     },
-    [refreshDomainCatalog, showToast],
+    [token, applySnapshot, refreshActivation, refreshDomainCatalog, showToast],
   );
 
   const handleUserLogout = useCallback(() => {
@@ -790,7 +755,24 @@ function MainInboxApp() {
     setAuthUser(null);
     showToast('info', 'আপনি লগআউট হয়েছেন।');
     void refreshDomainCatalog(null);
-  }, [userToken, refreshDomainCatalog, showToast]);
+    void refreshActivation(null);
+    if (token) {
+      void syncViewerOutlookAccounts(token, null)
+        .then((snapshot) => applySnapshot(snapshot))
+        .catch(() => undefined);
+    }
+  }, [userToken, token, applySnapshot, refreshActivation, refreshDomainCatalog, showToast]);
+
+  const handleSessionSnapshot = useCallback(
+    (snapshot: InboxSnapshot) => {
+      applySnapshot(snapshot);
+      setSelectedId(null);
+      setSelectedDetail(null);
+      setCopied(false);
+      showToast('success', `Cloudflare ইমেইল অটো চালু হয়েছে: ${snapshot.emailAddress}`);
+    },
+    [applySnapshot, showToast],
+  );
 
   const filteredMessages = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -815,6 +797,11 @@ function MainInboxApp() {
     features.enableGmailOAuth ||
     features.enableCloudflareUserDomains;
 
+  const showActivationOption = Boolean(
+    activationStatus?.enabled || features.enableActivationKeys || authUser?.activationRequired,
+  );
+  const activationLocked = Boolean(activationStatus?.blocked);
+
   const openConnectionsTab = (tabName: 'cloudflare' | 'gmail' | 'outlook', domainHint = '') => {
     setConnectionsError(null);
     setPrefillDomain(domainHint);
@@ -829,14 +816,22 @@ function MainInboxApp() {
       <Header
         creating={creating}
         authUser={authUser}
+        allowSignup={features.allowSignup}
         enableCustomAddress={features.enableCustomAddress}
         hasAnyConnectionFeature={hasAnyConnectionFeature}
+        showActivationKey={showActivationOption}
+        isActivated={Boolean(activationStatus?.isActivated)}
         onNewInbox={handleNewInbox}
         onOpenCustom={() => {
           setCustomError(null);
           setCustomModalOpen(true);
         }}
         onOpenConnections={() => openConnectionsTab('cloudflare')}
+        onOpenActivation={() => {
+          void refreshActivation(userToken);
+          setActivationModalOpen(true);
+        }}
+        onOpenAuth={handleOpenAuth}
         onLogout={handleUserLogout}
       />
 
@@ -959,6 +954,8 @@ function MainInboxApp() {
         open={connectionsOpen}
         initialTab={connectionsTab}
         prefillDomain={prefillDomain}
+        inboxToken={token}
+        userToken={userToken}
         outlookAccounts={outlookAccounts}
         activeOutlookId={activeOutlookId}
         gmailAccounts={gmailAccounts}
@@ -990,6 +987,7 @@ function MainInboxApp() {
         onUseCloudflareDomain={(dom) => {
           void handleDomainChange(dom);
         }}
+        onSessionSnapshot={handleSessionSnapshot}
         onDomainsChanged={() => {
           void refreshDomainCatalog(userToken);
         }}
@@ -999,8 +997,22 @@ function MainInboxApp() {
       <AuthModal
         open={authModalOpen}
         allowSignup={features.allowSignup}
+        initialMode={authInitialMode}
         onClose={() => setAuthModalOpen(false)}
         onAuthenticated={handleAuthenticated}
+      />
+
+      <ActivationKeyModal
+        open={activationModalOpen || activationLocked}
+        locked={activationLocked}
+        status={activationStatus}
+        userToken={userToken}
+        onClose={() => setActivationModalOpen(false)}
+        onRedeemed={(nextStatus, code) => {
+          setActivationStatus(nextStatus);
+          showToast('success', `অ্যাক্টিভেশন কি (${code}) সফলভাবে যুক্ত হয়েছে!`);
+          void refreshActivation(userToken);
+        }}
       />
 
       {toast && (

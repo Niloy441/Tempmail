@@ -17,46 +17,95 @@ import {
   type OutlookAccount,
 } from './outlook.ts';
 import {
+  autoProvisionCloudflareDomain,
+  buildCloudflareWorkerCode,
+} from './cloudflareApi.ts';
+import {
   toPublicGmailAccount,
   verifyAndSyncGmailAccount,
   type GmailAccount,
 } from './gmail.ts';
 import {
+  adoptGuestOutlookAccountsForUser,
+  adoptGuestSubdomainsForUser,
   countActiveCloudflareMessages,
+  countActiveCloudflareSubdomainsForViewer,
+  countAllActiveCloudflareSubdomains,
   countCustomDomains,
   countDisabledUsers,
   countDomainsOwnedByUser,
+  countSavedOutlookAccounts,
   countUsers,
+  createActivationKey,
+  createCloudflareSubdomain,
   createCustomDomain,
   createUser,
+  createUserSession,
   db,
+  decryptSecret,
+  deleteActivationKeyById,
+  deleteAllSessionsForUser,
   deleteCloudflareMessage,
+  deleteCloudflareSubdomainById,
   deleteCustomDomain,
+  deleteOutlookAccountById,
   deleteUser,
+  deleteUserSessionByToken,
+  findActivationKeyById,
   findCloudflareMessage,
+  findCloudflareSubdomainById,
+  findCloudflareSubdomainByName,
   findCustomDomainById,
   findCustomDomainByName,
+  findOutlookAccountById,
   findUserById,
+  findUserBySessionToken,
   findUserByUsername,
   getBooleanSetting,
   getDisabledPublicDomains,
   getIntSetting,
+  getLatestRedemptionForClient,
+  getLatestRedemptionForUser,
+  getOnlineUserIds,
   getSetting,
   hashPassword,
+  isTimestampActivated,
+  listAllActivationKeys,
+  listAllCloudflareSubdomainsForAdmin,
   listAllCustomDomains,
+  listAllOutlookAccountsForAdmin,
   listAllUsers,
   listCloudflareMessages,
+  listCloudflareSubdomainsForViewer,
   listDomainsForUser,
   listGlobalEnabledDomains,
+  listRecentActivationRedemptions,
+  listVisibleOutlookAccountsForViewer,
+  makeOutlookRecordId,
   purgeExpiredCloudflareMessages,
+  purgeExpiredCloudflareSubdomains,
+  purgeExpiredUserSessions,
+  redeemActivationKey,
   rotateCustomDomainSecret,
   saveCloudflareMessage,
+  saveOutlookAccount,
+  setActivationKeyStatus,
   setCustomDomainEnabled,
   setDisabledPublicDomains,
+  setOutlookAssignedUsers,
+  setOutlookVisibility,
   setSetting,
+  setUserActivatedUntil,
+  setUserActivationRequired,
   setUserDisabled,
+  updateCustomDomainCfMeta,
+  updateOutlookAccountTokens,
   verifyPassword,
   verifySecretSafe,
+  type CloudflareSubdomainRow,
+  type CustomDomainRow,
+  type OutlookAccountRow,
+  type UserRow,
 } from './db.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -174,6 +223,8 @@ function getAppFeatures() {
     enableCloudflareUserDomains: getBooleanSetting('enable_cloudflare_user_domains', true),
     enableCloudflareWebhook: getBooleanSetting('enable_cloudflare_webhook', true),
     enableCustomAddress: getBooleanSetting('enable_custom_address', true),
+    enableActivationKeys: getBooleanSetting('enable_activation_keys', false),
+    requireActivationGlobally: getBooleanSetting('require_activation_globally', false),
     maintenanceMode: getBooleanSetting('maintenance_mode', false),
   };
 }
@@ -817,6 +868,15 @@ async function fetchUpstreamMessages(session: InboxSession): Promise<EmailSummar
       htmlToPlainText,
       extractVerificationCodes,
       buildEmlContent,
+      onTokensUpdated: (updated) => {
+        updateOutlookAccountTokens(
+          updated.id,
+          updated.refreshToken,
+          updated.accessToken,
+          updated.accessTokenExpiresAt,
+          updated.mode,
+        );
+      },
     });
     session.detailCache.clear();
     for (const d of details) {
@@ -1579,23 +1639,133 @@ function broadcastEvent(session: InboxSession, eventName: string, payload: unkno
   }
 }
 
-const userAuthSessions = new Map<string, {userId: string; expiresAt: number}>();
 const adminAuthSessions = new Map<string, {expiresAt: number}>();
+const USER_COOKIE_NAME = 'bd_user_token';
 
-function getUserFromHeader(req: Request) {
-  const token = String(req.headers['x-user-token'] ?? '').trim();
+function parseCookieValue(req: Request, name: string): string {
+  const header = req.headers.cookie;
+  if (!header) return '';
+  const parts = header.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return '';
+}
+
+function setUserAuthCookie(res: Response, token: string): void {
+  res.cookie(USER_COOKIE_NAME, token, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none',
+    partitioned: true,
+    maxAge: AUTH_SESSION_TTL_MS,
+    path: '/',
+  });
+}
+
+function clearUserAuthCookie(res: Response): void {
+  res.clearCookie(USER_COOKIE_NAME, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none',
+    partitioned: true,
+    path: '/',
+  });
+}
+
+function getClientIdFromHeader(req: Request): string | null {
+  const raw = String(req.headers['x-client-id'] ?? '').trim().toLowerCase();
+  return UUID_RE.test(raw) ? raw : null;
+}
+
+function getUserFromHeader(req: Request): {token: string; user: UserRow} | null {
+  const headerToken = String(req.headers['x-user-token'] ?? '').trim();
+  const cookieToken = parseCookieValue(req, USER_COOKIE_NAME);
+  const token = headerToken || cookieToken;
   if (!/^[0-9a-f]{48}$/.test(token)) return null;
-  const sess = userAuthSessions.get(token);
-  if (!sess || Date.now() >= sess.expiresAt) {
-    if (sess) userAuthSessions.delete(token);
-    return null;
-  }
-  const user = findUserById(sess.userId);
-  if (!user || user.disabled === 1) {
-    userAuthSessions.delete(token);
-    return null;
-  }
+  const user = findUserBySessionToken(token);
+  if (!user) return null;
   return {token, user};
+}
+
+function toPublicUser(user: UserRow) {
+  return {
+    id: user.id,
+    username: user.username,
+    role: user.role,
+    activationRequired: user.activation_required === 1,
+    activatedUntil: user.activated_until ?? null,
+    isActivated: isTimestampActivated(user.activated_until),
+    createdAt: user.created_at,
+  };
+}
+
+function getActivationStatusForViewer(user: UserRow | null, clientId: string | null) {
+  const features = getAppFeatures();
+  const userRequired = Boolean(user && user.activation_required === 1);
+  let validUntil: number | null = user?.activated_until ?? null;
+  if (!isTimestampActivated(validUntil) && clientId) {
+    const guestRedemption = getLatestRedemptionForClient(clientId);
+    if (guestRedemption && isTimestampActivated(guestRedemption.valid_until)) {
+      validUntil = guestRedemption.valid_until;
+    }
+  }
+  const isLifetime = validUntil === -1;
+  const isActivated = isTimestampActivated(validUntil);
+  const mustActivate =
+    (features.enableActivationKeys && features.requireActivationGlobally) || userRequired;
+  const blocked = mustActivate && !isActivated;
+  return {
+    enabled: features.enableActivationKeys || userRequired,
+    globalEnabled: features.enableActivationKeys,
+    requiredGlobally: features.requireActivationGlobally,
+    userRequired,
+    mustActivate,
+    isActivated,
+    isLifetime,
+    validUntil,
+    blocked,
+  };
+}
+
+function rowToOutlookAccount(row: OutlookAccountRow): OutlookAccount {
+  return {
+    id: row.id,
+    email: row.email,
+    baseUser: row.base_user,
+    domain: row.domain,
+    refreshToken: decryptSecret(row.refresh_token_enc),
+    clientId: row.client_id,
+    accessToken: decryptSecret(row.access_token_enc),
+    accessTokenExpiresAt: row.access_token_expires_at,
+    mode: row.mode,
+    addedAt: row.created_at,
+    isAdminManaged: row.is_admin_managed === 1,
+    visibility: row.visibility,
+  };
+}
+
+function hydrateSessionOutlookAccounts(
+  session: InboxSession,
+  userId: string | null,
+  clientId: string | null,
+): void {
+  const rows = listVisibleOutlookAccountsForViewer({userId, clientId});
+  const nextMap = new Map<string, OutlookAccount>();
+  for (const row of rows) {
+    const decryptedRefresh = decryptSecret(row.refresh_token_enc);
+    if (!decryptedRefresh) continue;
+    nextMap.set(row.id, rowToOutlookAccount(row));
+  }
+  session.outlookAccounts = nextMap;
+  if (session.activeOutlookId && !session.outlookAccounts.has(session.activeOutlookId)) {
+    session.activeOutlookId = null;
+  }
 }
 
 function getAdminTokenFromHeader(req: Request): string | null {
@@ -1675,14 +1845,76 @@ setInterval(() => {
   for (const [key, bucket] of rateBuckets.entries()) {
     if (bucket.resetAt <= now) rateBuckets.delete(key);
   }
-  for (const [tok, s] of userAuthSessions.entries()) {
-    if (now >= s.expiresAt) userAuthSessions.delete(tok);
-  }
+  purgeExpiredUserSessions();
   for (const [tok, s] of adminAuthSessions.entries()) {
     if (now >= s.expiresAt) adminAuthSessions.delete(tok);
   }
   purgeExpiredCloudflareMessages();
+  const expiredSubdomains = purgeExpiredCloudflareSubdomains();
+  if (expiredSubdomains.length > 0) {
+    const expiredSet = new Set(expiredSubdomains);
+    for (const [token, session] of sessions.entries()) {
+      if (session.providerId === 'cloudflare' && expiredSet.has(session.domain.toLowerCase())) {
+        broadcastEvent(session, 'session:expired', {
+          reason: '১ ঘণ্টার মেয়াদ শেষ হওয়ায় সাবডোমেনটি স্বয়ংক্রিয়ভাবে মুছে ফেলা হয়েছে।',
+        });
+        destroySession(token);
+      }
+    }
+  }
 }, 30_000).unref();
+
+function resolveCustomDomainOrSubdomain(domainName: string): {
+  domain: string;
+  cfRow: CustomDomainRow;
+  isSubdomain: boolean;
+  subdomainRow: CloudflareSubdomainRow | null;
+} | null {
+  const clean = domainName.trim().toLowerCase();
+  if (!clean) return null;
+  const direct = findCustomDomainByName(clean);
+  if (direct) {
+    return {domain: direct.domain, cfRow: direct, isSubdomain: false, subdomainRow: null};
+  }
+  const sub = findCloudflareSubdomainByName(clean);
+  if (sub) {
+    const parent = findCustomDomainById(sub.parent_domain_id);
+    if (parent) {
+      return {domain: sub.subdomain, cfRow: parent, isSubdomain: true, subdomainRow: sub};
+    }
+  }
+  return null;
+}
+
+function generateSubdomainLabel(): string {
+  const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+  let out = '';
+  const bytes = crypto.randomBytes(7);
+  for (let i = 0; i < 7; i += 1) {
+    out += chars[bytes[i] % chars.length];
+  }
+  return out;
+}
+
+function sanitizeSubdomainPrefix(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 24);
+  return cleaned;
+}
+
+function expireSessionsForSubdomain(subdomain: string, reason: string): void {
+  const target = subdomain.trim().toLowerCase();
+  for (const [token, session] of sessions.entries()) {
+    if (session.providerId === 'cloudflare' && session.domain.toLowerCase() === target) {
+      broadcastEvent(session, 'session:expired', {reason});
+      destroySession(token);
+    }
+  }
+}
 
 async function syncSessionMessages(session: InboxSession): Promise<EmailSummary[]> {
   if (session.syncing) return session.messages;
@@ -1905,15 +2137,21 @@ async function startServer(): Promise<void> {
     const avoidDomain =
       typeof req.body?.avoidDomain === 'string' ? req.body.avoidDomain.trim().toLowerCase() : '';
 
-    // Check if requested domain is a Cloudflare custom domain (global or owned by logged-in user)
-    let cfRow = requestedDomain ? findCustomDomainByName(requestedDomain) : null;
+    // Check if requested domain is a Cloudflare custom domain or active generated subdomain
+    const resolvedCf = requestedDomain ? resolveCustomDomainOrSubdomain(requestedDomain) : null;
+    let cfRow = resolvedCf?.cfRow ?? null;
+    let cfTargetDomain = resolvedCf?.domain ?? '';
     if (cfRow) {
       const userCtx = getUserFromHeader(req);
       const canUse =
         cfRow.enabled === 1 &&
-        (cfRow.is_global === 1 ||
+        (resolvedCf?.isSubdomain ||
+          cfRow.is_global === 1 ||
           (features.enableCloudflareUserDomains && userCtx && cfRow.owner_user_id === userCtx.user.id));
-      if (!canUse) cfRow = null;
+      if (!canUse) {
+        cfRow = null;
+        cfTargetDomain = '';
+      }
     }
 
     if (!cfRow && usableCatalog.length === 0) {
@@ -1926,7 +2164,7 @@ async function startServer(): Promise<void> {
     const requestedPublic = features.enablePublicDomains ? domainMap.get(requestedDomain) : undefined;
     const target = cfRow
       ? {
-          domain: cfRow.domain,
+          domain: cfTargetDomain || cfRow.domain,
           label: cfRow.domain,
           provider: 'Cloudflare Routing',
           providerId: 'cloudflare' as ProviderId,
@@ -1992,6 +2230,9 @@ async function startServer(): Promise<void> {
         activeGmailId: null,
         lastGmailPollAt: 0,
       };
+      const viewerUser = getUserFromHeader(req);
+      const viewerClientId = getClientIdFromHeader(req);
+      hydrateSessionOutlookAccounts(session, viewerUser?.user.id ?? null, viewerClientId);
       sessions.set(token, session);
 
       await syncSessionMessages(session).catch(() => undefined);
@@ -2011,6 +2252,9 @@ async function startServer(): Promise<void> {
   app.get('/api/inbox', requireInboxSession, async (req: AuthedRequest, res) => {
     const session = req.inboxSession!;
     try {
+      const viewerUser = getUserFromHeader(req);
+      const viewerClientId = getClientIdFromHeader(req);
+      hydrateSessionOutlookAccounts(session, viewerUser?.user.id ?? null, viewerClientId);
       await syncSessionMessages(session);
       res.json(toSnapshot(session));
     } catch {
@@ -2093,19 +2337,22 @@ async function startServer(): Promise<void> {
     }
 
     const domName = requestedDomain || session.domain;
-    const cfRow = findCustomDomainByName(domName);
+    const resolvedCf = resolveCustomDomainOrSubdomain(domName);
+    const cfRow = resolvedCf?.cfRow ?? null;
     const userCtx = getUserFromHeader(req);
     if (
       cfRow &&
       cfRow.enabled === 1 &&
-      (cfRow.is_global === 1 || (userCtx && cfRow.owner_user_id === userCtx.user.id))
+      (resolvedCf?.isSubdomain ||
+        cfRow.is_global === 1 ||
+        (userCtx && cfRow.owner_user_id === userCtx.user.id))
     ) {
       await cleanupUpstreamMailbox(session);
       session.providerId = 'cloudflare';
       session.activeOutlookId = null;
       session.activeGmailId = null;
       session.emailUser = rawUser;
-      session.domain = cfRow.domain;
+      session.domain = resolvedCf!.domain;
       session.upstreamToken = '';
       session.alias = '';
       session.createdAt = Date.now();
@@ -2159,13 +2406,16 @@ async function startServer(): Promise<void> {
     const requestedDomain =
       typeof req.body?.domain === 'string' ? req.body.domain.trim().toLowerCase() : '';
 
-    // Check Cloudflare custom domains first
-    const cfRow = findCustomDomainByName(requestedDomain);
+    // Check Cloudflare custom domains or active generated subdomains first
+    const resolvedCf = resolveCustomDomainOrSubdomain(requestedDomain);
+    const cfRow = resolvedCf?.cfRow ?? null;
     if (cfRow) {
       const userCtx = getUserFromHeader(req);
       const canUse =
         cfRow.enabled === 1 &&
-        (cfRow.is_global === 1 || (userCtx && cfRow.owner_user_id === userCtx.user.id));
+        (resolvedCf?.isSubdomain ||
+          cfRow.is_global === 1 ||
+          (userCtx && cfRow.owner_user_id === userCtx.user.id));
       if (!canUse) {
         res.status(403).json({error: 'এই কাস্টম ডোমেন ব্যবহারের অনুমতি নেই।'});
         return;
@@ -2179,7 +2429,7 @@ async function startServer(): Promise<void> {
       session.activeOutlookId = null;
       session.activeGmailId = null;
       session.emailUser = safeUser;
-      session.domain = cfRow.domain;
+      session.domain = resolvedCf!.domain;
       session.upstreamToken = '';
       session.alias = '';
       session.messages = [];
@@ -2249,8 +2499,8 @@ async function startServer(): Promise<void> {
       res.status(429).json({error: 'অনেক দ্রুত চেষ্টা করা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।'});
       return;
     }
-    if (session.outlookAccounts.size >= 50) {
-      res.status(400).json({error: 'একটি সেশনে সর্বোচ্চ ৫০টি Outlook অ্যাকাউন্ট যোগ করা যাবে।'});
+    if (session.outlookAccounts.size >= 1000) {
+      res.status(400).json({error: 'সর্বোচ্চ ১০০০টি Outlook অ্যাকাউন্ট যোগ করা যাবে।'});
       return;
     }
 
@@ -2271,10 +2521,13 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    const userCtx = getUserFromHeader(req);
+    const viewerClientId = getClientIdFromHeader(req);
+    const ownerScope = userCtx ? `user:${userCtx.user.id}` : `client:${viewerClientId ?? session.token}`;
     const atIdx = email.indexOf('@');
     const baseUser = email.slice(0, atIdx).split('+')[0];
     const domain = email.slice(atIdx + 1);
-    const id = crypto.createHash('sha1').update(email).digest('hex').slice(0, 16);
+    const id = makeOutlookRecordId(ownerScope, email);
 
     const candidate: OutlookAccount = {
       id,
@@ -2287,17 +2540,41 @@ async function startServer(): Promise<void> {
       accessTokenExpiresAt: 0,
       mode: null,
       addedAt: Date.now(),
+      isAdminManaged: false,
+      visibility: 'owner',
     };
 
+    const skipVerify = Boolean(req.body?.skipVerify);
+
     try {
-      const details = await verifyAndSyncOutlookAccount(candidate, {
-        sanitizeEmailBody,
-        htmlToPlainText,
-        extractVerificationCodes,
-        buildEmlContent,
+      const details = skipVerify
+        ? []
+        : await verifyAndSyncOutlookAccount(candidate, {
+            sanitizeEmailBody,
+            htmlToPlainText,
+            extractVerificationCodes,
+            buildEmlContent,
+          });
+
+      // Persist encrypted Outlook account in SQLite so it survives reloads/new sessions until explicitly deleted
+      saveOutlookAccount({
+        id: candidate.id,
+        email: candidate.email,
+        baseUser: candidate.baseUser,
+        domain: candidate.domain,
+        refreshToken: candidate.refreshToken,
+        clientId: candidate.clientId,
+        accessToken: candidate.accessToken,
+        accessTokenExpiresAt: candidate.accessTokenExpiresAt,
+        mode: candidate.mode,
+        ownerUserId: userCtx?.user.id ?? null,
+        ownerClientId: viewerClientId,
+        isAdminManaged: false,
+        visibility: 'owner',
       });
 
       await cleanupUpstreamMailbox(session);
+      hydrateSessionOutlookAccounts(session, userCtx?.user.id ?? null, viewerClientId);
       session.outlookAccounts.set(id, candidate);
       session.activeOutlookId = id;
       session.providerId = 'outlook';
@@ -2331,9 +2608,119 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // Bulk Outlook / Outmail upload for users & guests (up to 500 per chunk, persists permanently encrypted)
+  app.post('/api/outlook/accounts/bulk', requireInboxSession, async (req: AuthedRequest, res) => {
+    if (!getBooleanSetting('enable_outlook_oauth', true)) {
+      res.status(403).json({error: 'Outlook সংযোগ বর্তমানে অ্যাডমিন দ্বারা বন্ধ রাখা হয়েছে।'});
+      return;
+    }
+    const session = req.inboxSession!;
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`outlook-bulk:${ip}`, 30, 60_000)) {
+      res.status(429).json({error: 'অনেক দ্রুত চেষ্টা করা হচ্ছে। একটু পর আবার চেষ্টা করুন।'});
+      return;
+    }
+    const rawEntries = Array.isArray(req.body?.entries) ? req.body.entries : [];
+    const skipVerify = Boolean(req.body?.skipVerify);
+    if (rawEntries.length === 0 || rawEntries.length > 500) {
+      res.status(400).json({error: 'প্রতি ব্যাচে ১ থেকে ৫০০টি Outlook অ্যাকাউন্ট দিন।'});
+      return;
+    }
+
+    const userCtx = getUserFromHeader(req);
+    const viewerClientId = getClientIdFromHeader(req);
+    const ownerScope = userCtx ? `user:${userCtx.user.id}` : `client:${viewerClientId ?? session.token}`;
+    const added: string[] = [];
+    const failed: Array<{email: string; error: string}> = [];
+
+    for (const item of rawEntries) {
+      const email = typeof item?.email === 'string' ? item.email.trim().toLowerCase() : '';
+      const refreshToken = typeof item?.refreshToken === 'string' ? item.refreshToken.trim() : '';
+      const clientId = typeof item?.clientId === 'string' ? item.clientId.trim() : '';
+      if (
+        !EMAIL_BASIC_RE.test(email) ||
+        !UUID_RE.test(clientId) ||
+        refreshToken.length < 20 ||
+        refreshToken.length > 4096 ||
+        /[\r\n\0]/.test(refreshToken)
+      ) {
+        failed.push({email: email || '(invalid)', error: 'ফরম্যাট সঠিক নয়'});
+        continue;
+      }
+      const atIdx = email.indexOf('@');
+      const baseUser = email.slice(0, atIdx).split('+')[0];
+      const domain = email.slice(atIdx + 1);
+      const id = makeOutlookRecordId(ownerScope, email);
+      const candidate: OutlookAccount = {
+        id,
+        email,
+        baseUser,
+        domain,
+        refreshToken,
+        clientId,
+        accessToken: '',
+        accessTokenExpiresAt: 0,
+        mode: null,
+        addedAt: Date.now(),
+        isAdminManaged: false,
+        visibility: 'owner',
+      };
+      try {
+        if (!skipVerify) {
+          await verifyAndSyncOutlookAccount(candidate, {
+            sanitizeEmailBody,
+            htmlToPlainText,
+            extractVerificationCodes,
+            buildEmlContent,
+          });
+        }
+        saveOutlookAccount({
+          id: candidate.id,
+          email: candidate.email,
+          baseUser: candidate.baseUser,
+          domain: candidate.domain,
+          refreshToken: candidate.refreshToken,
+          clientId: candidate.clientId,
+          accessToken: candidate.accessToken,
+          accessTokenExpiresAt: candidate.accessTokenExpiresAt,
+          mode: candidate.mode,
+          ownerUserId: userCtx?.user.id ?? null,
+          ownerClientId: viewerClientId,
+          isAdminManaged: false,
+          visibility: 'owner',
+        });
+        added.push(email);
+      } catch (err) {
+        failed.push({
+          email,
+          error: err instanceof Error ? err.message : 'টোকেন যাচাই করা যায়নি',
+        });
+      }
+    }
+
+    hydrateSessionOutlookAccounts(session, userCtx?.user.id ?? null, viewerClientId);
+    const snapshot = toSnapshot(session);
+    broadcastEvent(session, 'session:updated', snapshot);
+
+    if (added.length === 0) {
+      res.status(400).json({
+        error: failed[0]?.error || 'কোনো Outlook অ্যাকাউন্ট যুক্ত করা যায়নি।',
+        added,
+        failed,
+        snapshot,
+      });
+      return;
+    }
+
+    res.status(201).json({ok: true, added, failed, snapshot});
+  });
+
   app.post('/api/outlook/accounts/:id/select', requireInboxSession, async (req: AuthedRequest, res) => {
     const session = req.inboxSession!;
     const accId = String(req.params.id ?? '').trim();
+    const userCtx = getUserFromHeader(req);
+    const clientId = getClientIdFromHeader(req);
+    hydrateSessionOutlookAccounts(session, userCtx?.user.id ?? null, clientId);
     const acc = session.outlookAccounts.get(accId);
     if (!acc) {
       res.status(404).json({error: 'Outlook অ্যাকাউন্টটি পাওয়া যায়নি।'});
@@ -2371,6 +2758,9 @@ async function startServer(): Promise<void> {
   app.post('/api/outlook/accounts/:id/rotate', requireInboxSession, (req: AuthedRequest, res) => {
     const session = req.inboxSession!;
     const accId = String(req.params.id ?? '').trim();
+    const userCtx = getUserFromHeader(req);
+    const viewerClientId = getClientIdFromHeader(req);
+    hydrateSessionOutlookAccounts(session, userCtx?.user.id ?? null, viewerClientId);
     const acc = session.outlookAccounts.get(accId);
     if (!acc) {
       res.status(404).json({error: 'Outlook অ্যাকাউন্টটি পাওয়া যায়নি।'});
@@ -2390,9 +2780,26 @@ async function startServer(): Promise<void> {
   app.delete('/api/outlook/accounts/:id', requireInboxSession, async (req: AuthedRequest, res) => {
     const session = req.inboxSession!;
     const accId = String(req.params.id ?? '').trim();
-    if (!session.outlookAccounts.has(accId)) {
-      res.status(404).json({error: 'Outlook অ্যাকাউন্টটি পাওয়া যায়নি।'});
-      return;
+    const userCtx = getUserFromHeader(req);
+    const clientId = getClientIdFromHeader(req);
+    const dbRow = findOutlookAccountById(accId);
+    if (!dbRow) {
+      if (!session.outlookAccounts.has(accId)) {
+        res.status(404).json({error: 'Outlook অ্যাকাউন্টটি পাওয়া যায়নি।'});
+        return;
+      }
+    } else {
+      if (dbRow.is_admin_managed === 1) {
+        res.status(403).json({error: 'অ্যাডমিন কর্তৃক যুক্ত Outlook অ্যাকাউন্ট মুছে ফেলা যাবে না।'});
+        return;
+      }
+      const isOwnerUser = Boolean(userCtx && dbRow.owner_user_id === userCtx.user.id);
+      const isOwnerClient = Boolean(clientId && dbRow.owner_client_id === clientId);
+      if (!isOwnerUser && !isOwnerClient) {
+        res.status(403).json({error: 'এই Outlook অ্যাকাউন্টটি মুছে ফেলার অনুমতি নেই।'});
+        return;
+      }
+      deleteOutlookAccountById(accId);
     }
     session.outlookAccounts.delete(accId);
 
@@ -2728,14 +3135,16 @@ async function startServer(): Promise<void> {
       return;
     }
     const user = createUser(username, password);
-    const userToken = crypto.randomBytes(24).toString('hex');
-    userAuthSessions.set(userToken, {
-      userId: user.id,
-      expiresAt: Date.now() + AUTH_SESSION_TTL_MS,
-    });
+    const clientId = getClientIdFromHeader(req);
+    if (clientId) {
+      adoptGuestOutlookAccountsForUser(clientId, user.id);
+      adoptGuestSubdomainsForUser(clientId, user.id);
+    }
+    const userToken = createUserSession(user.id, AUTH_SESSION_TTL_MS);
+    setUserAuthCookie(res, userToken);
     res.status(201).json({
       token: userToken,
-      user: {id: user.id, username: user.username, role: user.role, createdAt: user.created_at},
+      user: toPublicUser(user),
     });
   });
 
@@ -2757,20 +3166,23 @@ async function startServer(): Promise<void> {
       res.status(403).json({error: 'এই অ্যাকাউন্টটি অ্যাডমিন দ্বারা স্থগিত করা হয়েছে।'});
       return;
     }
-    const userToken = crypto.randomBytes(24).toString('hex');
-    userAuthSessions.set(userToken, {
-      userId: user.id,
-      expiresAt: Date.now() + AUTH_SESSION_TTL_MS,
-    });
+    const clientId = getClientIdFromHeader(req);
+    if (clientId) {
+      adoptGuestOutlookAccountsForUser(clientId, user.id);
+      adoptGuestSubdomainsForUser(clientId, user.id);
+    }
+    const userToken = createUserSession(user.id, AUTH_SESSION_TTL_MS);
+    setUserAuthCookie(res, userToken);
     res.json({
       token: userToken,
-      user: {id: user.id, username: user.username, role: user.role, createdAt: user.created_at},
+      user: toPublicUser(user),
     });
   });
 
   app.post('/api/auth/logout', (req, res) => {
     const userCtx = getUserFromHeader(req);
-    if (userCtx) userAuthSessions.delete(userCtx.token);
+    if (userCtx) deleteUserSessionByToken(userCtx.token);
+    clearUserAuthCookie(res);
     res.json({ok: true});
   });
 
@@ -2781,13 +3193,64 @@ async function startServer(): Promise<void> {
       return;
     }
     res.json({
-      user: {
-        id: userCtx.user.id,
-        username: userCtx.user.username,
-        role: userCtx.user.role,
-        createdAt: userCtx.user.created_at,
-      },
+      token: userCtx.token,
+      user: toPublicUser(userCtx.user),
     });
+  });
+
+  // Activation Key status & user redemption endpoints
+  app.get('/api/activation/status', (req, res) => {
+    const userCtx = getUserFromHeader(req);
+    const clientId = getClientIdFromHeader(req);
+    res.json(getActivationStatusForViewer(userCtx?.user ?? null, clientId));
+  });
+
+  app.post('/api/activation/redeem', (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`actredeem:${ip}`, 20, 60_000)) {
+      res.status(429).json({error: 'অনেক দ্রুত চেষ্টা করা হয়েছে। কিছুক্ষণ পর আবার চেষ্টা করুন।'});
+      return;
+    }
+    const userCtx = getUserFromHeader(req);
+    const clientId = getClientIdFromHeader(req);
+    const features = getAppFeatures();
+    if (!features.enableActivationKeys && !(userCtx && userCtx.user.activation_required === 1)) {
+      res.status(403).json({error: 'অ্যাক্টিভেশন কি সিস্টেম বর্তমানে বন্ধ আছে।'});
+      return;
+    }
+    const code = typeof req.body?.code === 'string' ? req.body.code.trim().toUpperCase() : '';
+    if (!code || code.length < 4 || code.length > 64) {
+      res.status(400).json({error: 'সঠিক অ্যাক্টিভেশন কি দিন।'});
+      return;
+    }
+    const result = redeemActivationKey({
+      code,
+      user: userCtx?.user ?? null,
+      clientId,
+    });
+    if (!result.ok) {
+      res.status(400).json({error: result.error});
+      return;
+    }
+    const freshUser = userCtx ? findUserById(userCtx.user.id) : null;
+    res.json({
+      ok: true,
+      code: result.code,
+      durationDays: result.durationDays,
+      validUntil: result.validUntil,
+      status: getActivationStatusForViewer(freshUser, clientId),
+    });
+  });
+
+  // Sync visible Outlook accounts into an existing session (called after login/logout)
+  app.post('/api/outlook/sync-viewer', requireInboxSession, (req: AuthedRequest, res) => {
+    const session = req.inboxSession!;
+    const userCtx = getUserFromHeader(req);
+    const clientId = getClientIdFromHeader(req);
+    hydrateSessionOutlookAccounts(session, userCtx?.user.id ?? null, clientId);
+    const snapshot = toSnapshot(session);
+    broadcastEvent(session, 'session:updated', snapshot);
+    res.json(snapshot);
   });
 
   // Logged-in user Cloudflare custom domain management
@@ -2819,10 +3282,10 @@ async function startServer(): Promise<void> {
     res.json({domains, webhookUrl});
   });
 
-  // Zero-signup public Cloudflare custom domain registration (protected by rate-limit & admin toggle)
-  app.post('/api/public/domains', (req, res) => {
+  // Automatic Cloudflare custom domain registration + optional API auto-provisioning + instant email generation
+  app.post('/api/public/domains', async (req, res) => {
     const ip = getClientIp(req);
-    if (!checkRateLimit(`pubdom:${ip}`, 10, 60_000)) {
+    if (!checkRateLimit(`pubdom:${ip}`, 15, 60_000)) {
       res.status(429).json({error: 'অনেক দ্রুত অনুরোধ পাঠানো হয়েছে। কিছুক্ষণ পর চেষ্টা করুন।'});
       return;
     }
@@ -2849,42 +3312,281 @@ async function startServer(): Promise<void> {
       });
       return;
     }
-    const existing = findCustomDomainByName(rawDomain);
-    if (existing) {
-      if (existing.enabled !== 1) {
+    const cfApiToken =
+      typeof req.body?.cfApiToken === 'string' ? req.body.cfApiToken.trim() : '';
+    const cfAccountId =
+      typeof req.body?.cfAccountId === 'string' ? req.body.cfAccountId.trim() : '';
+    const webhookUrl = getWebhookUrl(req);
+    const userCtx = getUserFromHeader(req);
+
+    let domainRow = findCustomDomainByName(rawDomain);
+    let alreadyRegistered = false;
+
+    if (domainRow) {
+      alreadyRegistered = true;
+      if (domainRow.enabled !== 1) {
         res.status(403).json({error: 'এই ডোমেনটি অ্যাডমিন দ্বারা বন্ধ রাখা হয়েছে।'});
         return;
       }
-      // Never leak existing webhookSecret to unauthenticated callers
-      res.status(200).json({
-        alreadyRegistered: true,
-        domain: {
-          id: existing.id,
-          domain: existing.domain,
-          enabled: true,
-          webhookSecret: '',
-          webhookUrl: getWebhookUrl(req),
-          createdAt: existing.created_at,
-        },
+    } else {
+      domainRow = createCustomDomain({
+        domain: rawDomain,
+        ownerUserId: userCtx?.user.id ?? null,
+        isGlobal: true,
+        cfAutoStatus: cfApiToken ? 'provisioning' : 'ready',
+      });
+    }
+
+    // Optional one-shot real Cloudflare API auto-setup (never stores or logs cfApiToken)
+    let autoSetup = null;
+    if (cfApiToken) {
+      const canProvision = !alreadyRegistered || (userCtx && domainRow.owner_user_id === userCtx.user.id);
+      if (canProvision) {
+        autoSetup = await autoProvisionCloudflareDomain({
+          domain: domainRow.domain,
+          apiToken: cfApiToken,
+          accountId: cfAccountId || undefined,
+          webhookUrl,
+          webhookSecret: domainRow.webhook_secret,
+        });
+        updateCustomDomainCfMeta(domainRow.id, {
+          cfZoneId: autoSetup.zoneId,
+          cfWorkerName: autoSetup.workerName,
+          cfAutoStatus: autoSetup.ok ? 'auto_connected' : 'partial',
+        });
+      }
+    }
+
+    // Automatically generate & activate a fresh email address on this domain in the caller's inbox session
+    let autoSessionSnapshot = null;
+    const bearerToken = extractBearerToken(req);
+    const activeSession = bearerToken ? sessions.get(bearerToken) : undefined;
+    if (activeSession && Date.now() < activeSession.expiresAt) {
+      await cleanupUpstreamMailbox(activeSession);
+      activeSession.providerId = 'cloudflare';
+      activeSession.activeOutlookId = null;
+      activeSession.activeGmailId = null;
+      activeSession.emailUser = generateRealisticUsername();
+      activeSession.domain = domainRow.domain;
+      activeSession.upstreamToken = '';
+      activeSession.alias = '';
+      activeSession.messages = [];
+      activeSession.detailCache.clear();
+      activeSession.knownIds.clear();
+      activeSession.readIds.clear();
+      activeSession.expiresAt = Date.now() + SESSION_TTL_MS;
+      await syncSessionMessages(activeSession).catch(() => undefined);
+      autoSessionSnapshot = toSnapshot(activeSession);
+      broadcastEvent(activeSession, 'session:updated', autoSessionSnapshot);
+    }
+
+    const canRevealSecret = !alreadyRegistered || (userCtx && domainRow.owner_user_id === userCtx.user.id);
+    res.status(alreadyRegistered ? 200 : 201).json({
+      alreadyRegistered,
+      domain: {
+        id: domainRow.id,
+        domain: domainRow.domain,
+        enabled: true,
+        webhookSecret: canRevealSecret ? domainRow.webhook_secret : '',
+        webhookUrl,
+        cfAutoStatus: autoSetup ? (autoSetup.ok ? 'auto_connected' : 'partial') : domainRow.cf_auto_status,
+        workerName: autoSetup?.workerName ?? domainRow.cf_worker_name ?? null,
+        createdAt: domainRow.created_at,
+      },
+      autoSetup,
+      workerCode: canRevealSecret ? buildCloudflareWorkerCode(webhookUrl, domainRow.webhook_secret) : '',
+      session: autoSessionSnapshot,
+    });
+  });
+
+  // Temporary auto-expiring Cloudflare subdomains (1h default TTL, manual delete, unlimited or admin-limited)
+  app.get('/api/cloudflare/subdomains', (req, res) => {
+    purgeExpiredCloudflareSubdomains();
+    const userCtx = getUserFromHeader(req);
+    const clientId = getClientIdFromHeader(req);
+    const limit = Math.max(0, getIntSetting('max_subdomains_per_user', 0));
+    const ttlMinutes = Math.min(1440, Math.max(5, getIntSetting('subdomain_ttl_minutes', 60)));
+
+    const globalDomains = listGlobalEnabledDomains().map((d) => d.domain);
+    const userDomains = userCtx
+      ? listDomainsForUser(userCtx.user.id)
+          .filter((d) => d.enabled === 1)
+          .map((d) => d.domain)
+      : [];
+    const parentDomains = Array.from(new Set([...globalDomains, ...userDomains])).sort();
+
+    const rows = listCloudflareSubdomainsForViewer({
+      userId: userCtx?.user.id ?? null,
+      clientId,
+    });
+    res.json({
+      subdomains: rows.map((r) => ({
+        id: r.id,
+        subdomain: r.subdomain,
+        parentDomain: r.parent_domain,
+        createdAt: r.created_at,
+        expiresAt: r.expires_at,
+      })),
+      limit,
+      activeCount: rows.length,
+      ttlMinutes,
+      parentDomains,
+    });
+  });
+
+  app.post('/api/cloudflare/subdomains', async (req, res) => {
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`cfsub:${ip}`, 40, 60_000)) {
+      res.status(429).json({error: 'অনেক দ্রুত চেষ্টা করা হচ্ছে। একটু পর আবার চেষ্টা করুন।'});
+      return;
+    }
+    const features = getAppFeatures();
+    if (!features.enableCloudflareUserDomains) {
+      res.status(403).json({error: 'Cloudflare সাবডোমেন তৈরি বর্তমানে অ্যাডমিন দ্বারা বন্ধ আছে।'});
+      return;
+    }
+    purgeExpiredCloudflareSubdomains();
+    const userCtx = getUserFromHeader(req);
+    const clientId = getClientIdFromHeader(req);
+    if (!userCtx && !clientId) {
+      res.status(400).json({error: 'ব্রাউজার সেশন শনাক্ত করা যায়নি। পেজটি রিলোড করে আবার চেষ্টা করুন।'});
+      return;
+    }
+
+    const limit = Math.max(0, getIntSetting('max_subdomains_per_user', 0));
+    const activeCount = countActiveCloudflareSubdomainsForViewer({
+      userId: userCtx?.user.id ?? null,
+      clientId,
+    });
+    if (limit > 0 && activeCount >= limit) {
+      res.status(403).json({
+        error: `আপনি সর্বোচ্চ ${limit}টি সক্রিয় সাবডোমেন তৈরি করতে পারবেন। নতুন বানাতে আগের একটি ডিলিট করুন বা মেয়াদ শেষ হওয়া পর্যন্ত অপেক্ষা করুন।`,
       });
       return;
     }
-    const created = createCustomDomain({
-      domain: rawDomain,
-      ownerUserId: null,
-      isGlobal: true,
+
+    const requestedParent =
+      typeof req.body?.parentDomain === 'string'
+        ? req.body.parentDomain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '')
+        : '';
+
+    let parentRow: CustomDomainRow | null = requestedParent
+      ? findCustomDomainByName(requestedParent)
+      : null;
+    if (!parentRow && !requestedParent) {
+      const globals = listGlobalEnabledDomains();
+      if (globals.length > 0) parentRow = globals[0];
+      else if (userCtx) {
+        const owned = listDomainsForUser(userCtx.user.id).filter((d) => d.enabled === 1);
+        if (owned.length > 0) parentRow = owned[0];
+      }
+    }
+
+    if (!parentRow || parentRow.enabled !== 1) {
+      res.status(404).json({
+        error: 'কোনো সক্রিয় Cloudflare রুট ডোমেন পাওয়া যায়নি। আগে একটি Cloudflare ডোমেন যুক্ত করুন।',
+      });
+      return;
+    }
+    const canUseParent =
+      parentRow.is_global === 1 || (userCtx && parentRow.owner_user_id === userCtx.user.id);
+    if (!canUseParent) {
+      res.status(403).json({error: 'এই রুট ডোমেনটি ব্যবহারের অনুমতি নেই।'});
+      return;
+    }
+
+    const prefixRaw = typeof req.body?.prefix === 'string' ? req.body.prefix : '';
+    const customPrefix = sanitizeSubdomainPrefix(prefixRaw);
+    let candidate = '';
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const label =
+        customPrefix && attempt === 0
+          ? customPrefix
+          : customPrefix
+            ? `${customPrefix}-${generateSubdomainLabel().slice(0, 4)}`
+            : generateSubdomainLabel();
+      const full = `${label}.${parentRow.domain}`.toLowerCase();
+      if (DOMAIN_HOSTNAME_RE.test(full) && !findCustomDomainByName(full) && !findCloudflareSubdomainByName(full)) {
+        candidate = full;
+        break;
+      }
+    }
+    if (!candidate) {
+      res.status(409).json({error: 'এই নামের সাবডোমেন ইতিমধ্যেই চালু আছে। অন্য প্রিফিক্স দিন বা আবার চেষ্টা করুন।'});
+      return;
+    }
+
+    const ttlMinutes = Math.min(1440, Math.max(5, getIntSetting('subdomain_ttl_minutes', 60)));
+    const created = createCloudflareSubdomain({
+      subdomain: candidate,
+      parentDomainId: parentRow.id,
+      parentDomain: parentRow.domain,
+      ownerUserId: userCtx?.user.id ?? null,
+      ownerClientId: clientId,
+      ttlMs: ttlMinutes * 60_000,
     });
+
+    // Activate fresh email on this generated subdomain immediately if caller has an inbox session
+    let autoSessionSnapshot = null;
+    const bearerToken = extractBearerToken(req);
+    const activeSession = bearerToken ? sessions.get(bearerToken) : undefined;
+    if (activeSession && Date.now() < activeSession.expiresAt) {
+      await cleanupUpstreamMailbox(activeSession);
+      activeSession.providerId = 'cloudflare';
+      activeSession.activeOutlookId = null;
+      activeSession.activeGmailId = null;
+      activeSession.emailUser = generateRealisticUsername();
+      activeSession.domain = created.subdomain;
+      activeSession.upstreamToken = '';
+      activeSession.alias = '';
+      activeSession.messages = [];
+      activeSession.detailCache.clear();
+      activeSession.knownIds.clear();
+      activeSession.readIds.clear();
+      activeSession.expiresAt = Math.min(Date.now() + SESSION_TTL_MS, created.expires_at);
+      await syncSessionMessages(activeSession).catch(() => undefined);
+      autoSessionSnapshot = toSnapshot(activeSession);
+      broadcastEvent(activeSession, 'session:updated', autoSessionSnapshot);
+    }
+
     res.status(201).json({
-      alreadyRegistered: false,
-      domain: {
+      subdomain: {
         id: created.id,
-        domain: created.domain,
-        enabled: true,
-        webhookSecret: created.webhook_secret,
-        webhookUrl: getWebhookUrl(req),
+        subdomain: created.subdomain,
+        parentDomain: created.parent_domain,
         createdAt: created.created_at,
+        expiresAt: created.expires_at,
       },
+      limit,
+      activeCount: activeCount + 1,
+      ttlMinutes,
+      session: autoSessionSnapshot,
     });
+  });
+
+  app.delete('/api/cloudflare/subdomains/:id', (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    const existing = findCloudflareSubdomainById(id);
+    if (!existing) {
+      res.status(404).json({error: 'সাবডোমেন পাওয়া যায়নি।'});
+      return;
+    }
+    const userCtx = getUserFromHeader(req);
+    const clientId = getClientIdFromHeader(req);
+    const isOwner =
+      (existing.owner_user_id && userCtx && existing.owner_user_id === userCtx.user.id) ||
+      (!existing.owner_user_id && clientId && existing.owner_client_id === clientId) ||
+      (existing.owner_client_id && clientId && existing.owner_client_id === clientId && userCtx && existing.owner_user_id === userCtx.user.id);
+    if (!isOwner) {
+      res.status(403).json({error: 'এই সাবডোমেনটি মুছে ফেলার অনুমতি নেই।'});
+      return;
+    }
+    deleteCloudflareSubdomainById(existing.id);
+    expireSessionsForSubdomain(
+      existing.subdomain,
+      'সাবডোমেনটি আপনি মুছে ফেলায় এই ইনবক্সটি বন্ধ করা হয়েছে।',
+    );
+    res.json({ok: true, deletedSubdomain: existing.subdomain});
   });
 
   // Open any registered Cloudflare domain or supported public relay domain/email instantly (zero signup)
@@ -2927,8 +3629,9 @@ async function startServer(): Promise<void> {
           ? generateRealisticUsername()
           : session.emailUser;
 
-    // 1. Registered & enabled Cloudflare custom domain (zero login required!)
-    const cfRow = findCustomDomainByName(targetDomain);
+    // 1. Registered & enabled Cloudflare custom domain or active temp subdomain (zero login required!)
+    const resolvedCf = resolveCustomDomainOrSubdomain(targetDomain);
+    const cfRow = resolvedCf?.cfRow ?? null;
     if (cfRow) {
       if (cfRow.enabled !== 1) {
         res.status(403).json({error: 'এই ডোমেনটি বর্তমানে বন্ধ রাখা হয়েছে।'});
@@ -2939,7 +3642,7 @@ async function startServer(): Promise<void> {
       session.activeOutlookId = null;
       session.activeGmailId = null;
       session.emailUser = safeUser;
-      session.domain = cfRow.domain;
+      session.domain = resolvedCf!.domain;
       session.upstreamToken = '';
       session.alias = '';
       session.messages = [];
@@ -3103,7 +3806,8 @@ async function startServer(): Promise<void> {
           return;
         }
         const domain = toRaw.split('@')[1];
-        const cfDomain = findCustomDomainByName(domain);
+        const resolvedCf = resolveCustomDomainOrSubdomain(domain);
+        const cfDomain = resolvedCf?.cfRow ?? null;
         if (!cfDomain || cfDomain.enabled !== 1) {
           res.status(404).json({error: 'Domain not registered or disabled'});
           return;
@@ -3262,16 +3966,12 @@ async function startServer(): Promise<void> {
     const allCustomDomains = listAllCustomDomains();
     const totalUsers = countUsers();
     const disabledUsers = countDisabledUsers();
-    const onlineUserIds = new Set<string>();
-    for (const s of userAuthSessions.values()) {
-      if (Date.now() < s.expiresAt) onlineUserIds.add(s.userId);
-    }
+    const onlineUserIds = getOnlineUserIds();
     let activeGmailConnections = 0;
-    let activeOutlookConnections = 0;
     for (const sess of sessions.values()) {
       activeGmailConnections += sess.gmailAccounts.size;
-      activeOutlookConnections += sess.outlookAccounts.size;
     }
+    const savedOutlookAccounts = listAllOutlookAccountsForAdmin();
     const publicDomains = rawCatalog.map((d) => ({
       domain: d.domain,
       blocklistHits: d.blocklistHits,
@@ -3288,11 +3988,12 @@ async function startServer(): Promise<void> {
         activeSessions: sessions.size,
         customDomains: countCustomDomains(),
         enabledCustomDomains: allCustomDomains.filter((d) => d.enabled === 1).length,
+        activeSubdomains: countAllActiveCloudflareSubdomains(),
         publicDomainsTotal: rawCatalog.length,
         publicDomainsEnabled: rawCatalog.filter((d) => !disabledPublic.has(d.domain)).length,
         activeCloudflareMessages: countActiveCloudflareMessages(),
         activeGmailConnections,
-        activeOutlookConnections,
+        activeOutlookConnections: countSavedOutlookAccounts(),
       },
       users: listAllUsers().map((u) => ({
         ...u,
@@ -3304,14 +4005,22 @@ async function startServer(): Promise<void> {
         ownerUsername: d.owner_username ?? 'Global (Admin)',
         isGlobal: d.is_global === 1,
         enabled: d.enabled === 1,
+        cfAutoStatus: d.cf_auto_status ?? 'ready',
+        workerName: d.cf_worker_name ?? null,
         webhookSecret: d.webhook_secret,
         webhookUrl,
         createdAt: d.created_at,
       })),
+      subdomains: listAllCloudflareSubdomainsForAdmin(),
+      outlookAccounts: savedOutlookAccounts,
+      activationKeys: listAllActivationKeys(),
+      activationRedemptions: listRecentActivationRedemptions(),
       publicDomains,
       settings: {
         ...features,
         maxDomainsPerUser: getIntSetting('max_domains_per_user', 5),
+        maxSubdomainsPerUser: Math.max(0, getIntSetting('max_subdomains_per_user', 0)),
+        subdomainTtlMinutes: Math.min(1440, Math.max(5, getIntSetting('subdomain_ttl_minutes', 60))),
         messageRetentionHours: getIntSetting('message_retention_hours', 24),
         envPasswordActive: Boolean(ENV_ADMIN_PASSWORD),
       },
@@ -3320,9 +4029,7 @@ async function startServer(): Promise<void> {
 
   app.post('/api/admin/users/:id/logout', requireAdmin, (req, res) => {
     const id = String(req.params.id ?? '').trim();
-    for (const [tok, s] of userAuthSessions.entries()) {
-      if (s.userId === id) userAuthSessions.delete(tok);
-    }
+    deleteAllSessionsForUser(id);
     res.json({ok: true});
   });
 
@@ -3350,10 +4057,30 @@ async function startServer(): Promise<void> {
       res.status(404).json({error: 'ইউজার পাওয়া যায়নি।'});
       return;
     }
-    if (disabled) {
-      for (const [tok, s] of userAuthSessions.entries()) {
-        if (s.userId === id) userAuthSessions.delete(tok);
-      }
+    res.json({ok: true});
+  });
+
+  app.patch('/api/admin/users/:id/activation', requireAdmin, (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    const user = findUserById(id);
+    if (!user) {
+      res.status(404).json({error: 'ইউজার পাওয়া যায়নি।'});
+      return;
+    }
+    if (typeof req.body?.activationRequired === 'boolean') {
+      setUserActivationRequired(id, req.body.activationRequired);
+    }
+    if (req.body?.clearActivation === true) {
+      setUserActivatedUntil(id, null, null);
+    } else if (req.body?.lifetime === true) {
+      setUserActivatedUntil(id, -1, null);
+    } else if (typeof req.body?.extendDays === 'number' && req.body.extendDays > 0) {
+      const days = Math.min(3650, Math.floor(req.body.extendDays));
+      const baseMs =
+        user.activated_until && user.activated_until > Date.now()
+          ? user.activated_until
+          : Date.now();
+      setUserActivatedUntil(id, baseMs + days * 24 * 60 * 60 * 1000, user.activated_key_id);
     }
     res.json({ok: true});
   });
@@ -3364,15 +4091,205 @@ async function startServer(): Promise<void> {
       res.status(404).json({error: 'ইউজার পাওয়া যায়নি।'});
       return;
     }
-    for (const [tok, s] of userAuthSessions.entries()) {
-      if (s.userId === id) userAuthSessions.delete(tok);
+    deleteAllSessionsForUser(id);
+    res.json({ok: true});
+  });
+
+  // Admin Outlook account management (add, bulk-add, scope to all / specific users / admin-only, delete)
+  app.post('/api/admin/outlook', requireAdmin, async (req, res) => {
+    const rawEntries = Array.isArray(req.body?.entries) ? req.body.entries : [];
+    const visibilityRaw = String(req.body?.visibility ?? 'all');
+    const visibility: 'all' | 'selected' | 'admin' =
+      visibilityRaw === 'selected' || visibilityRaw === 'admin' ? visibilityRaw : 'all';
+    const assignedUserIds = Array.isArray(req.body?.assignedUserIds)
+      ? req.body.assignedUserIds.map(String)
+      : [];
+    const skipVerify = Boolean(req.body?.skipVerify);
+
+    if (rawEntries.length === 0 || rawEntries.length > 500) {
+      res.status(400).json({error: 'প্রতি ব্যাচে ১ থেকে ৫০০টি Outlook অ্যাকাউন্ট দিন।'});
+      return;
+    }
+
+    const added: string[] = [];
+    const failed: Array<{email: string; error: string}> = [];
+
+    for (const item of rawEntries) {
+      const email = typeof item?.email === 'string' ? item.email.trim().toLowerCase() : '';
+      const refreshToken = typeof item?.refreshToken === 'string' ? item.refreshToken.trim() : '';
+      const clientId = typeof item?.clientId === 'string' ? item.clientId.trim() : '';
+      if (!EMAIL_BASIC_RE.test(email) || !UUID_RE.test(clientId) || refreshToken.length < 20) {
+        failed.push({email: email || '(invalid)', error: 'ফরম্যাট সঠিক নয়'});
+        continue;
+      }
+      const atIdx = email.indexOf('@');
+      const baseUser = email.slice(0, atIdx).split('+')[0];
+      const domain = email.slice(atIdx + 1);
+      const id = makeOutlookRecordId('admin', email);
+      const candidate: OutlookAccount = {
+        id,
+        email,
+        baseUser,
+        domain,
+        refreshToken,
+        clientId,
+        accessToken: '',
+        accessTokenExpiresAt: 0,
+        mode: null,
+        addedAt: Date.now(),
+        isAdminManaged: true,
+        visibility,
+      };
+      try {
+        if (!skipVerify) {
+          await verifyAndSyncOutlookAccount(candidate, {
+            sanitizeEmailBody,
+            htmlToPlainText,
+            extractVerificationCodes,
+            buildEmlContent,
+          });
+        }
+        saveOutlookAccount({
+          id: candidate.id,
+          email: candidate.email,
+          baseUser: candidate.baseUser,
+          domain: candidate.domain,
+          refreshToken: candidate.refreshToken,
+          clientId: candidate.clientId,
+          accessToken: candidate.accessToken,
+          accessTokenExpiresAt: candidate.accessTokenExpiresAt,
+          mode: candidate.mode,
+          ownerUserId: null,
+          ownerClientId: null,
+          isAdminManaged: true,
+          visibility,
+          assignedUserIds: visibility === 'selected' ? assignedUserIds : [],
+        });
+        added.push(email);
+      } catch (err) {
+        failed.push({
+          email,
+          error: err instanceof Error ? err.message : 'টোকেন যাচাই করা যায়নি',
+        });
+      }
+    }
+
+    if (added.length === 0) {
+      res.status(400).json({
+        error: failed[0]?.error || 'কোনো Outlook অ্যাকাউন্ট যুক্ত করা যায়নি।',
+        failed,
+      });
+      return;
+    }
+
+    res.status(201).json({ok: true, added, failed});
+  });
+
+  app.patch('/api/admin/outlook/:id', requireAdmin, (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    const row = findOutlookAccountById(id);
+    if (!row) {
+      res.status(404).json({error: 'Outlook অ্যাকাউন্ট পাওয়া যায়নি।'});
+      return;
+    }
+    const visibilityRaw = String(req.body?.visibility ?? row.visibility);
+    const visibility: 'owner' | 'all' | 'selected' | 'admin' =
+      visibilityRaw === 'all' ||
+      visibilityRaw === 'selected' ||
+      visibilityRaw === 'admin' ||
+      visibilityRaw === 'owner'
+        ? visibilityRaw
+        : row.visibility;
+    setOutlookVisibility(id, visibility);
+    if (Array.isArray(req.body?.assignedUserIds)) {
+      setOutlookAssignedUsers(id, req.body.assignedUserIds.map(String));
     }
     res.json({ok: true});
   });
 
-  app.post('/api/admin/domains', requireAdmin, (req, res) => {
+  app.delete('/api/admin/outlook/:id', requireAdmin, (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    if (!deleteOutlookAccountById(id)) {
+      res.status(404).json({error: 'Outlook অ্যাকাউন্ট পাওয়া যায়নি।'});
+      return;
+    }
+    res.json({ok: true});
+  });
+
+  // Admin Activation Key management
+  app.post('/api/admin/activation/keys', requireAdmin, (req, res) => {
+    const count = Math.min(50, Math.max(1, Number.parseInt(String(req.body?.count ?? '1'), 10) || 1));
+    const prefix = typeof req.body?.prefix === 'string' ? req.body.prefix : 'BDROP';
+    const customCode =
+      count === 1 && typeof req.body?.customCode === 'string'
+        ? req.body.customCode.trim().toUpperCase()
+        : '';
+    const label = typeof req.body?.label === 'string' ? req.body.label : '';
+    const note = typeof req.body?.note === 'string' ? req.body.note : '';
+    const durationDays = Math.max(0, Number.parseInt(String(req.body?.durationDays ?? '30'), 10) || 0);
+    const maxUses = Math.max(0, Number.parseInt(String(req.body?.maxUses ?? '1'), 10) || 0);
+    const assignedUserId =
+      typeof req.body?.assignedUserId === 'string' && req.body.assignedUserId.trim()
+        ? req.body.assignedUserId.trim()
+        : null;
+    let expiresAt: number | null = null;
+    if (typeof req.body?.expiresAt === 'string' && req.body.expiresAt.trim()) {
+      const parsed = Date.parse(req.body.expiresAt.trim());
+      if (Number.isFinite(parsed) && parsed > Date.now()) {
+        expiresAt = parsed;
+      }
+    } else if (typeof req.body?.expiresAt === 'number' && req.body.expiresAt > Date.now()) {
+      expiresAt = Math.floor(req.body.expiresAt);
+    }
+
+    const created: Array<{id: string; code: string}> = [];
+    for (let i = 0; i < count; i += 1) {
+      const row = createActivationKey({
+        code: customCode || undefined,
+        prefix,
+        label,
+        durationDays,
+        expiresAt,
+        maxUses,
+        assignedUserId,
+        note,
+      });
+      created.push({id: row.id, code: row.code});
+    }
+    res.status(201).json({ok: true, keys: created});
+  });
+
+  app.patch('/api/admin/activation/keys/:id', requireAdmin, (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    const existing = findActivationKeyById(id);
+    if (!existing) {
+      res.status(404).json({error: 'অ্যাক্টিভেশন কি পাওয়া যায়নি।'});
+      return;
+    }
+    const status = req.body?.status === 'revoked' ? 'revoked' : 'active';
+    setActivationKeyStatus(id, status);
+    res.json({ok: true});
+  });
+
+  app.delete('/api/admin/activation/keys/:id', requireAdmin, (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    if (!deleteActivationKeyById(id)) {
+      res.status(404).json({error: 'অ্যাক্টিভেশন কি পাওয়া যায়নি।'});
+      return;
+    }
+    res.json({ok: true});
+  });
+
+  app.post('/api/admin/domains', requireAdmin, async (req, res) => {
     const rawDomain =
-      typeof req.body?.domain === 'string' ? req.body.domain.trim().toLowerCase() : '';
+      typeof req.body?.domain === 'string'
+        ? req.body.domain
+            .trim()
+            .toLowerCase()
+            .replace(/^https?:\/\//, '')
+            .replace(/\/.*$/, '')
+            .replace(/^.*@/, '')
+        : '';
     if (!DOMAIN_HOSTNAME_RE.test(rawDomain) || rawDomain.length > 120) {
       res.status(400).json({error: 'সঠিক ডোমেন নাম দিন (যেমন: mail.example.com)।'});
       return;
@@ -3381,11 +4298,34 @@ async function startServer(): Promise<void> {
       res.status(409).json({error: 'এই ডোমেনটি ইতিমধ্যেই যুক্ত আছে।'});
       return;
     }
+    const cfApiToken =
+      typeof req.body?.cfApiToken === 'string' ? req.body.cfApiToken.trim() : '';
+    const cfAccountId =
+      typeof req.body?.cfAccountId === 'string' ? req.body.cfAccountId.trim() : '';
+    const webhookUrl = getWebhookUrl(req);
     const created = createCustomDomain({
       domain: rawDomain,
       ownerUserId: null,
       isGlobal: true,
+      cfAutoStatus: cfApiToken ? 'provisioning' : 'ready',
     });
+
+    let autoSetup = null;
+    if (cfApiToken) {
+      autoSetup = await autoProvisionCloudflareDomain({
+        domain: created.domain,
+        apiToken: cfApiToken,
+        accountId: cfAccountId || undefined,
+        webhookUrl,
+        webhookSecret: created.webhook_secret,
+      });
+      updateCustomDomainCfMeta(created.id, {
+        cfZoneId: autoSetup.zoneId,
+        cfWorkerName: autoSetup.workerName,
+        cfAutoStatus: autoSetup.ok ? 'auto_connected' : 'partial',
+      });
+    }
+
     res.status(201).json({
       domain: {
         id: created.id,
@@ -3393,10 +4333,13 @@ async function startServer(): Promise<void> {
         ownerUsername: 'Global (Admin)',
         isGlobal: true,
         enabled: true,
+        cfAutoStatus: autoSetup ? (autoSetup.ok ? 'auto_connected' : 'partial') : created.cf_auto_status,
+        workerName: autoSetup?.workerName ?? null,
         webhookSecret: created.webhook_secret,
-        webhookUrl: getWebhookUrl(req),
+        webhookUrl,
         createdAt: created.created_at,
       },
+      autoSetup,
     });
   });
 
@@ -3429,6 +4372,20 @@ async function startServer(): Promise<void> {
     res.json({ok: true});
   });
 
+  app.delete('/api/admin/subdomains/:id', requireAdmin, (req, res) => {
+    const id = String(req.params.id ?? '').trim();
+    const deleted = deleteCloudflareSubdomainById(id);
+    if (!deleted) {
+      res.status(404).json({error: 'সাবডোমেন পাওয়া যায়নি।'});
+      return;
+    }
+    expireSessionsForSubdomain(
+      deleted.subdomain,
+      'অ্যাডমিন সাবডোমেনটি মুছে ফেলায় এই ইনবক্সটি বন্ধ করা হয়েছে।',
+    );
+    res.json({ok: true});
+  });
+
   app.patch('/api/admin/settings', requireAdmin, (req, res) => {
     const boolMap: ReadonlyArray<[string, string]> = [
       ['allowSignup', 'allow_signup'],
@@ -3438,6 +4395,8 @@ async function startServer(): Promise<void> {
       ['enableCloudflareUserDomains', 'enable_cloudflare_user_domains'],
       ['enableCloudflareWebhook', 'enable_cloudflare_webhook'],
       ['enableCustomAddress', 'enable_custom_address'],
+      ['enableActivationKeys', 'enable_activation_keys'],
+      ['requireActivationGlobally', 'require_activation_globally'],
       ['maintenanceMode', 'maintenance_mode'],
     ];
     for (const [bodyKey, settingKey] of boolMap) {
@@ -3448,6 +4407,14 @@ async function startServer(): Promise<void> {
     if (typeof req.body?.maxDomainsPerUser === 'number') {
       const clamped = Math.min(50, Math.max(1, Math.floor(req.body.maxDomainsPerUser)));
       setSetting('max_domains_per_user', String(clamped));
+    }
+    if (typeof req.body?.maxSubdomainsPerUser === 'number') {
+      const clamped = Math.min(500, Math.max(0, Math.floor(req.body.maxSubdomainsPerUser)));
+      setSetting('max_subdomains_per_user', String(clamped));
+    }
+    if (typeof req.body?.subdomainTtlMinutes === 'number') {
+      const clamped = Math.min(1440, Math.max(5, Math.floor(req.body.subdomainTtlMinutes)));
+      setSetting('subdomain_ttl_minutes', String(clamped));
     }
     if (typeof req.body?.messageRetentionHours === 'number') {
       const clamped = Math.min(168, Math.max(1, Math.floor(req.body.messageRetentionHours)));

@@ -36,6 +36,8 @@ export interface OutlookAccountSummary {
   baseUser: string;
   domain: string;
   mode: 'graph' | 'imap' | null;
+  isAdminManaged?: boolean;
+  visibility?: 'owner' | 'all' | 'selected' | 'admin';
 }
 
 export interface GmailAccountSummary {
@@ -50,7 +52,39 @@ export interface AuthUser {
   id: string;
   username: string;
   role: 'user' | 'admin';
+  activationRequired?: boolean;
+  activatedUntil?: number | null;
+  isActivated?: boolean;
   createdAt: number;
+}
+
+export interface ActivationStatus {
+  enabled: boolean;
+  globalEnabled: boolean;
+  requiredGlobally: boolean;
+  userRequired: boolean;
+  mustActivate: boolean;
+  isActivated: boolean;
+  isLifetime: boolean;
+  validUntil: number | null;
+  blocked: boolean;
+}
+
+export interface CloudflareAutoStep {
+  step: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface CloudflareAutoSetupResult {
+  ok: boolean;
+  zoneId: string | null;
+  zoneName: string | null;
+  accountId: string | null;
+  workerName: string | null;
+  steps: CloudflareAutoStep[];
+  error?: string;
 }
 
 export interface UserCustomDomain {
@@ -59,7 +93,21 @@ export interface UserCustomDomain {
   enabled: boolean;
   webhookSecret: string;
   webhookUrl: string;
+  cfAutoStatus?: string;
+  workerName?: string | null;
   createdAt: number;
+}
+
+export interface CloudflareSubdomain {
+  id: string;
+  subdomain: string;
+  parentDomain: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface AdminCloudflareSubdomain extends CloudflareSubdomain {
+  ownerUsername: string;
 }
 
 export interface AdminStatus {
@@ -77,7 +125,46 @@ export interface AppFeatures {
   enableCloudflareUserDomains: boolean;
   enableCloudflareWebhook: boolean;
   enableCustomAddress: boolean;
+  enableActivationKeys: boolean;
+  requireActivationGlobally: boolean;
   maintenanceMode: boolean;
+}
+
+export interface AdminOutlookAccount {
+  id: string;
+  email: string;
+  baseUser: string;
+  domain: string;
+  mode: 'graph' | 'imap' | null;
+  isAdminManaged: boolean;
+  ownerUsername: string;
+  visibility: 'owner' | 'all' | 'selected' | 'admin';
+  assignedUserIds: string[];
+  createdAt: number;
+}
+
+export interface AdminActivationKey {
+  id: string;
+  code: string;
+  label: string;
+  durationDays: number;
+  expiresAt: number | null;
+  maxUses: number;
+  usedCount: number;
+  assignedUserId: string | null;
+  assignedUsername: string | null;
+  status: 'active' | 'revoked';
+  effectiveState: 'active' | 'used' | 'expired' | 'revoked';
+  note: string;
+  createdAt: number;
+}
+
+export interface AdminActivationRedemption {
+  id: string;
+  keyCode: string;
+  username: string;
+  redeemedAt: number;
+  validUntil: number;
 }
 
 export interface AdminOverview {
@@ -89,6 +176,7 @@ export interface AdminOverview {
     activeSessions: number;
     customDomains: number;
     enabledCustomDomains: number;
+    activeSubdomains: number;
     publicDomainsTotal: number;
     publicDomainsEnabled: number;
     activeCloudflareMessages: number;
@@ -101,6 +189,10 @@ export interface AdminOverview {
     role: string;
     disabled: boolean;
     domainCount: number;
+    outlookCount: number;
+    activationRequired: boolean;
+    activatedUntil: number | null;
+    isActivated: boolean;
     online: boolean;
     createdAt: number;
   }>;
@@ -110,10 +202,16 @@ export interface AdminOverview {
     ownerUsername: string;
     isGlobal: boolean;
     enabled: boolean;
+    cfAutoStatus?: string;
+    workerName?: string | null;
     webhookSecret: string;
     webhookUrl: string;
     createdAt: number;
   }>;
+  subdomains: AdminCloudflareSubdomain[];
+  outlookAccounts: AdminOutlookAccount[];
+  activationKeys: AdminActivationKey[];
+  activationRedemptions: AdminActivationRedemption[];
   publicDomains: Array<{
     domain: string;
     blocklistHits: number;
@@ -122,6 +220,8 @@ export interface AdminOverview {
   }>;
   settings: AppFeatures & {
     maxDomainsPerUser: number;
+    maxSubdomainsPerUser: number;
+    subdomainTtlMinutes: number;
     messageRetentionHours: number;
     envPasswordActive: boolean;
   };

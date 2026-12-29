@@ -1,34 +1,93 @@
-import {useCallback, useEffect, useMemo, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
+  KeyRound,
   LogOut,
+  Mail,
   Plus,
   RefreshCw,
   Search,
   Shield,
   Trash2,
+  Upload,
   UserX,
+  XCircle,
 } from 'lucide-react';
 import {
   adminAddGlobalDomain,
+  adminAddOutlookAccounts,
   adminClearInboxSessions,
+  adminCreateActivationKeys,
+  adminDeleteActivationKey,
   adminDeleteDomain,
+  adminDeleteOutlookAccount,
+  adminDeleteSubdomain,
   adminDeleteUser,
   adminPurgeExpiredOrAllMessages,
   adminResetUserSessions,
   adminRotateDomainSecret,
+  adminSetActivationKeyStatus,
   adminSetUserDisabled,
   adminToggleDomain,
+  adminUpdateOutlookAccess,
   adminUpdateSettings,
+  adminUpdateUserActivation,
   claimAdminPassword,
   fetchAdminOverview,
   fetchAdminStatus,
   loginAdmin,
   logoutAdmin,
 } from '../api.ts';
-import type {AdminOverview, AdminStatus, AppFeatures} from '../types.ts';
+import type {
+  AdminOutlookAccount,
+  AdminOverview,
+  AdminStatus,
+  AppFeatures,
+  CloudflareAutoSetupResult,
+} from '../types.ts';
+import {formatValidityRemaining} from './ActivationKeyModal.tsx';
+import {
+  OUTLOOK_UPLOAD_ACCEPT,
+  parseOutlookBulk,
+  readOutlookUploadFile,
+} from '../utils/parseOutlook.ts';
 
-type AdminTab = 'overview' | 'users' | 'domains' | 'settings';
+const BULK_UPLOAD_CHUNK_SIZE = 50;
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+
+type AdminTab = 'overview' | 'users' | 'outlook' | 'activation' | 'domains' | 'settings';
+type OutlookVisibility = 'all' | 'selected' | 'admin';
+
+
+
+const VISIBILITY_LABELS: Record<AdminOutlookAccount['visibility'], string> = {
+  all: 'সকল ইউজার',
+  selected: 'নির্দিষ্ট ইউজার',
+  admin: 'শুধু অ্যাডমিন',
+  owner: 'ইউজার নিজস্ব',
+};
+
+const KEY_STATE_META: Record<
+  'active' | 'used' | 'expired' | 'revoked',
+  {label: string; className: string}
+> = {
+  active: {label: 'সক্রিয়', className: 'text-emerald-700 dark:text-emerald-400'},
+  used: {label: 'ব্যবহৃত', className: 'text-slate-600 dark:text-slate-400'},
+  expired: {label: 'মেয়াদোত্তীর্ণ', className: 'text-amber-700 dark:text-amber-400'},
+  revoked: {label: 'বাতিল', className: 'text-red-600 dark:text-red-400'},
+};
+
+const DURATION_PRESETS = [
+  {days: 1, label: '১ দিন'},
+  {days: 7, label: '৭ দিন'},
+  {days: 30, label: '৩০ দিন'},
+  {days: 90, label: '৯০ দিন'},
+  {days: 365, label: '১ বছর'},
+  {days: 0, label: 'লাইফটাইম'},
+];
 
 interface ToggleItem {
   key: keyof AppFeatures;
@@ -72,6 +131,16 @@ const FEATURE_TOGGLES: ToggleItem[] = [
     key: 'enableCustomAddress',
     title: 'কাস্টম নাম / +এলিয়াস এডিট',
     description: 'ব্যবহারকারীদের নিজের পছন্দমতো ইউজারনেম বা +এলিয়াস ট্যাগ বসানোর অপশন।',
+  },
+  {
+    key: 'enableActivationKeys',
+    title: 'অ্যাক্টিভেশন কি সিস্টেম',
+    description: 'বন্ধ থাকলে ইউজারদের কাছে অ্যাক্টিভেশন কি অপশন লুকানো থাকবে। চালু করলে আলাদা অপশন দেখাবে।',
+  },
+  {
+    key: 'requireActivationGlobally',
+    title: 'সবার জন্য অ্যাক্টিভেশন বাধ্যতামূলক',
+    description: 'চালু করলে সকল ইউজারকে বৈধ অ্যাক্টিভেশন কি ছাড়া ইনবক্স ব্যবহারে বাধা দেওয়া হবে।',
   },
   {
     key: 'maintenanceMode',
@@ -133,7 +202,45 @@ export function AdminPanel() {
   const [userFilter, setUserFilter] = useState<'all' | 'active' | 'disabled' | 'online'>('all');
 
   const [newDomain, setNewDomain] = useState('');
+  const [domainCfOpen, setDomainCfOpen] = useState(false);
+  const [domainCfToken, setDomainCfToken] = useState('');
+  const [domainCfAccountId, setDomainCfAccountId] = useState('');
+  const [domainAutoSetup, setDomainAutoSetup] = useState<CloudflareAutoSetupResult | null>(null);
+
+  const [outlookBulkText, setOutlookBulkText] = useState('');
+  const [outlookVisibility, setOutlookVisibility] = useState<OutlookVisibility>('all');
+  const [outlookAssignedIds, setOutlookAssignedIds] = useState<string[]>([]);
+  const [outlookSkipVerify, setOutlookSkipVerify] = useState(false);
+  const [outlookBusy, setOutlookBusy] = useState(false);
+  const [outlookProgress, setOutlookProgress] = useState<{done: number; total: number} | null>(null);
+  const [outlookReport, setOutlookReport] = useState<{
+    added: string[];
+    failed: Array<{email: string; error: string}>;
+  } | null>(null);
+  const adminOutlookFileRef = useRef<HTMLInputElement | null>(null);
+  const adminOutlookPreview = useMemo(
+    () => (outlookBulkText.trim() ? parseOutlookBulk(outlookBulkText) : null),
+    [outlookBulkText],
+  );
+  const [editingOutlookId, setEditingOutlookId] = useState<string | null>(null);
+  const [editOutlookVis, setEditOutlookVis] = useState<OutlookVisibility>('all');
+  const [editOutlookUsers, setEditOutlookUsers] = useState<string[]>([]);
+
+  const [keyCount, setKeyCount] = useState('1');
+  const [keyPrefix, setKeyPrefix] = useState('BDROP');
+  const [keyCustomCode, setKeyCustomCode] = useState('');
+  const [keyLabel, setKeyLabel] = useState('');
+  const [keyNote, setKeyNote] = useState('');
+  const [keyDurationDays, setKeyDurationDays] = useState('30');
+  const [keyMaxUses, setKeyMaxUses] = useState('1');
+  const [keyExpiresAt, setKeyExpiresAt] = useState('');
+  const [keyAssignedUserId, setKeyAssignedUserId] = useState('');
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [lastCreatedKeys, setLastCreatedKeys] = useState<string[]>([]);
+
   const [maxDomainsInput, setMaxDomainsInput] = useState('5');
+  const [maxSubdomainsInput, setMaxSubdomainsInput] = useState('0');
+  const [subdomainTtlInput, setSubdomainTtlInput] = useState('60');
   const [retentionInput, setRetentionInput] = useState('24');
   const [newAdminPass, setNewAdminPass] = useState('');
   const [busy, setBusy] = useState(false);
@@ -152,6 +259,8 @@ export function AdminPanel() {
     const data = await fetchAdminOverview(tok);
     setOverview(data);
     setMaxDomainsInput(String(data.settings.maxDomainsPerUser));
+    setMaxSubdomainsInput(String(data.settings.maxSubdomainsPerUser ?? 0));
+    setSubdomainTtlInput(String(data.settings.subdomainTtlMinutes ?? 60));
     setRetentionInput(String(data.settings.messageRetentionHours));
   }, []);
 
@@ -257,15 +366,218 @@ export function AdminPanel() {
     }
   };
 
+  const handleUserActivationUpdate = async (
+    userId: string,
+    payload: {
+      activationRequired?: boolean;
+      extendDays?: number;
+      lifetime?: boolean;
+      clearActivation?: boolean;
+    },
+    successText: string,
+  ) => {
+    if (!adminToken) return;
+    try {
+      await adminUpdateUserActivation(adminToken, userId, payload);
+      await loadOverview(adminToken);
+      showNotice(successText);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'অ্যাক্টিভেশন আপডেট করা যায়নি।');
+    }
+  };
+
+  const handleAdminOutlookFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > MAX_UPLOAD_BYTES) {
+      showError('ফাইলটি ৫ MB-এর চেয়ে ছোট হতে হবে।');
+      return;
+    }
+    try {
+      const content = await readOutlookUploadFile(file);
+      if (!content.trim()) {
+        showError('ফাইলটিতে কোনো ডেটা পাওয়া যায়নি।');
+        return;
+      }
+      setOutlookReport(null);
+      setOutlookBulkText((prev) => (prev.trim() ? `${prev.trim()}\n${content}` : content));
+      showNotice(`${file.name} লোড হয়েছে।`);
+    } catch {
+      showError('ফাইলটি পড়া যায়নি। সঠিক .xlsx, .xls, .ods, .csv, .tsv, .txt বা .json ফাইল দিন।');
+    }
+  };
+
+  const handleAddOutlookAccounts = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminToken) return;
+    const parsed = parseOutlookBulk(outlookBulkText);
+    if (parsed.entries.length === 0) {
+      showError(
+        'কোনো বৈধ Outlook/Outmail অ্যাকাউন্ট পাওয়া যায়নি। Email, Refresh Token ও Client ID (UUID) থাকলে যেকোনো ফরম্যাট কাজ করবে।',
+      );
+      return;
+    }
+    if (outlookVisibility === 'selected' && outlookAssignedIds.length === 0) {
+      showError('নির্দিষ্ট ইউজার অপশনে অন্তত ১ জন ইউজার নির্বাচন করুন।');
+      return;
+    }
+    setOutlookBusy(true);
+    setOutlookReport(null);
+    setOutlookProgress({done: 0, total: parsed.entries.length});
+    const addedAll: string[] = [];
+    const failedAll: Array<{email: string; error: string}> = [];
+    try {
+      for (let i = 0; i < parsed.entries.length; i += BULK_UPLOAD_CHUNK_SIZE) {
+        const chunk = parsed.entries.slice(i, i + BULK_UPLOAD_CHUNK_SIZE);
+        try {
+          const res = await adminAddOutlookAccounts(adminToken, {
+            entries: chunk,
+            visibility: outlookVisibility,
+            assignedUserIds: outlookVisibility === 'selected' ? outlookAssignedIds : [],
+            skipVerify: outlookSkipVerify,
+          });
+          addedAll.push(...res.added);
+          failedAll.push(...res.failed);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'আপলোড ব্যর্থ হয়েছে';
+          failedAll.push(...chunk.map((c) => ({email: c.email, error: msg})));
+        }
+        setOutlookProgress({
+          done: Math.min(i + chunk.length, parsed.entries.length),
+          total: parsed.entries.length,
+        });
+      }
+      setOutlookReport({added: addedAll, failed: failedAll});
+      if (addedAll.length > 0) setOutlookBulkText('');
+      await loadOverview(adminToken);
+      const invalidNote =
+        parsed.invalidLines.length > 0 ? ` (${parsed.invalidLines.length}টি অসম্পূর্ণ লাইন বাদ)` : '';
+      showNotice(`${addedAll.length}টি Outlook/Outmail অ্যাকাউন্ট স্থায়ীভাবে যুক্ত হয়েছে।${invalidNote}`);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'Outlook অ্যাকাউন্ট যুক্ত করা যায়নি।');
+    } finally {
+      setOutlookBusy(false);
+      setOutlookProgress(null);
+    }
+  };
+
+  const startEditOutlook = (acc: AdminOutlookAccount) => {
+    setEditingOutlookId(acc.id);
+    setEditOutlookVis(
+      acc.visibility === 'selected' || acc.visibility === 'admin' ? acc.visibility : 'all',
+    );
+    setEditOutlookUsers([...acc.assignedUserIds]);
+  };
+
+  const handleSaveOutlookAccess = async (accountId: string) => {
+    if (!adminToken) return;
+    if (editOutlookVis === 'selected' && editOutlookUsers.length === 0) {
+      showError('অন্তত ১ জন ইউজার নির্বাচন করুন।');
+      return;
+    }
+    try {
+      await adminUpdateOutlookAccess(adminToken, accountId, {
+        visibility: editOutlookVis,
+        assignedUserIds: editOutlookVis === 'selected' ? editOutlookUsers : [],
+      });
+      setEditingOutlookId(null);
+      await loadOverview(adminToken);
+      showNotice('Outlook অ্যাক্সেস আপডেট করা হয়েছে।');
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'অ্যাক্সেস আপডেট করা যায়নি।');
+    }
+  };
+
+  const handleDeleteOutlook = async (accountId: string, email: string) => {
+    if (!adminToken) return;
+    try {
+      await adminDeleteOutlookAccount(adminToken, accountId);
+      if (editingOutlookId === accountId) setEditingOutlookId(null);
+      await loadOverview(adminToken);
+      showNotice(`${email} মুছে ফেলা হয়েছে।`);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'Outlook অ্যাকাউন্ট মুছে ফেলা যায়নি।');
+    }
+  };
+
+  const handleCreateActivationKeys = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminToken) return;
+    const count = Math.min(50, Math.max(1, Number.parseInt(keyCount, 10) || 1));
+    const durationDays = Math.max(0, Number.parseInt(keyDurationDays, 10) || 0);
+    const maxUses = Math.max(0, Number.parseInt(keyMaxUses, 10) || 0);
+    setKeyBusy(true);
+    try {
+      const res = await adminCreateActivationKeys(adminToken, {
+        count,
+        prefix: keyPrefix.trim().toUpperCase() || 'BDROP',
+        customCode: count === 1 && keyCustomCode.trim() ? keyCustomCode.trim().toUpperCase() : undefined,
+        label: keyLabel.trim(),
+        note: keyNote.trim(),
+        durationDays,
+        maxUses,
+        assignedUserId: keyAssignedUserId || null,
+        expiresAt: keyExpiresAt ? new Date(keyExpiresAt).toISOString() : null,
+      });
+      setLastCreatedKeys(res.keys.map((k) => k.code));
+      setKeyCustomCode('');
+      setKeyLabel('');
+      setKeyNote('');
+      await loadOverview(adminToken);
+      showNotice(`${res.keys.length}টি অ্যাক্টিভেশন কি তৈরি হয়েছে।`);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'অ্যাক্টিভেশন কি তৈরি করা যায়নি।');
+    } finally {
+      setKeyBusy(false);
+    }
+  };
+
+  const handleToggleKeyStatus = async (id: string, current: 'active' | 'revoked') => {
+    if (!adminToken) return;
+    const next = current === 'active' ? 'revoked' : 'active';
+    try {
+      await adminSetActivationKeyStatus(adminToken, id, next);
+      await loadOverview(adminToken);
+      showNotice(next === 'revoked' ? 'অ্যাক্টিভেশন কি বাতিল করা হয়েছে।' : 'অ্যাক্টিভেশন কি পুনরায় চালু হয়েছে।');
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'কি স্ট্যাটাস পরিবর্তন করা যায়নি।');
+    }
+  };
+
+  const handleDeleteActivationKey = async (id: string, code: string) => {
+    if (!adminToken) return;
+    try {
+      await adminDeleteActivationKey(adminToken, id);
+      await loadOverview(adminToken);
+      showNotice(`${code} মুছে ফেলা হয়েছে।`);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'অ্যাক্টিভেশন কি মুছে ফেলা যায়নি।');
+    }
+  };
+
   const handleAddGlobalDomain = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adminToken) return;
+    const cleanToken = domainCfToken.trim();
+    const cleanAccountId = domainCfAccountId.trim();
     setBusy(true);
+    setDomainAutoSetup(null);
     try {
-      await adminAddGlobalDomain(adminToken, newDomain.trim().toLowerCase());
+      const res = await adminAddGlobalDomain(adminToken, newDomain.trim().toLowerCase(), {
+        ...(cleanToken ? {cfApiToken: cleanToken} : {}),
+        ...(cleanAccountId ? {cfAccountId: cleanAccountId} : {}),
+      });
       setNewDomain('');
+      setDomainCfToken('');
+      setDomainCfAccountId('');
+      if (res.autoSetup) setDomainAutoSetup(res.autoSetup);
       await loadOverview(adminToken);
-      showNotice('গ্লোবাল Cloudflare ডোমেন যুক্ত হয়েছে।');
+      showNotice(
+        res.autoSetup?.ok
+          ? 'গ্লোবাল Cloudflare ডোমেন ও অটোমেটিক সেটআপ সম্পন্ন হয়েছে।'
+          : 'গ্লোবাল Cloudflare ডোমেন যুক্ত হয়েছে।',
+      );
     } catch (err) {
       showError(err instanceof Error ? err.message : 'ডোমেন যোগ করা যায়নি।');
     } finally {
@@ -294,6 +606,8 @@ export function AdminPanel() {
     try {
       await adminUpdateSettings(adminToken, {
         maxDomainsPerUser: Number.parseInt(maxDomainsInput, 10) || 5,
+        maxSubdomainsPerUser: Math.max(0, Number.parseInt(maxSubdomainsInput, 10) || 0),
+        subdomainTtlMinutes: Math.max(5, Number.parseInt(subdomainTtlInput, 10) || 60),
         messageRetentionHours: Number.parseInt(retentionInput, 10) || 24,
         ...(newAdminPass ? {newAdminPassword: newAdminPass} : {}),
       });
@@ -304,6 +618,43 @@ export function AdminPanel() {
       showError(err instanceof Error ? err.message : 'সেটিংস আপডেট ব্যর্থ হয়েছে।');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleSaveSubdomainPolicy = async (limitVal: number, ttlVal?: number) => {
+    if (!adminToken) return;
+    setBusy(true);
+    try {
+      const nextLimit = Math.max(0, Math.min(500, Math.floor(limitVal)));
+      const nextTtl =
+        typeof ttlVal === 'number'
+          ? Math.max(5, Math.min(1440, Math.floor(ttlVal)))
+          : Math.max(5, Number.parseInt(subdomainTtlInput, 10) || 60);
+      await adminUpdateSettings(adminToken, {
+        maxSubdomainsPerUser: nextLimit,
+        subdomainTtlMinutes: nextTtl,
+      });
+      await loadOverview(adminToken);
+      showNotice(
+        nextLimit === 0
+          ? `সাবডোমেন লিমিট আনলিমিটেড করা হয়েছে (${nextTtl} মিনিট পর অটো ডিলিট)।`
+          : `প্রতি ইউজার সর্বোচ্চ ${nextLimit}টি সাবডোমেন সেট করা হয়েছে (${nextTtl} মিনিট পর অটো ডিলিট)।`,
+      );
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'সাবডোমেন লিমিট সংরক্ষণ করা যায়নি।');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteAdminSubdomain = async (id: string, subdomain: string) => {
+    if (!adminToken) return;
+    try {
+      await adminDeleteSubdomain(adminToken, id);
+      await loadOverview(adminToken);
+      showNotice(`${subdomain} মুছে ফেলা হয়েছে।`);
+    } catch (err) {
+      showError(err instanceof Error ? err.message : 'সাবডোমেন মুছে ফেলা যায়নি।');
     }
   };
 
@@ -448,11 +799,13 @@ export function AdminPanel() {
         )}
 
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800">
+          <div className="flex flex-wrap gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800">
             {(
               [
-                {id: 'overview', label: 'ওভারভিউ ও কন্ট্রোল'},
+                {id: 'overview', label: 'ওভারভিউ'},
                 {id: 'users', label: `ইউজার (${overview.stats.totalUsers})`},
+                {id: 'outlook', label: `Outlook (${overview.outlookAccounts.length})`},
+                {id: 'activation', label: `অ্যাক্টিভেশন কি (${overview.activationKeys.length})`},
                 {id: 'domains', label: `ডোমেন (${overview.customDomains.length + overview.publicDomains.length})`},
                 {id: 'settings', label: 'সকল সেটিংস'},
               ] as const
@@ -461,10 +814,10 @@ export function AdminPanel() {
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
-                className={`rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors sm:text-sm whitespace-nowrap ${
+                className={`whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold transition-colors sm:px-3.5 sm:text-sm ${
                   tab === item.id
                     ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
                 }`}
               >
                 {item.label}
@@ -491,7 +844,7 @@ export function AdminPanel() {
                 {
                   label: 'কাস্টম Cloudflare ডোমেন',
                   value: overview.stats.customDomains,
-                  sub: `চালু ${overview.stats.enabledCustomDomains} · পাবলিক চালু ${overview.stats.publicDomainsEnabled}/${overview.stats.publicDomainsTotal}`,
+                  sub: `চালু ${overview.stats.enabledCustomDomains} · সাবডোমেন ${overview.stats.activeSubdomains}`,
                 },
                 {
                   label: 'সক্রিয় CF মেসেজ',
@@ -615,20 +968,21 @@ export function AdminPanel() {
             </div>
 
             <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-              <table className="w-full min-w-[540px] text-left text-sm">
+              <table className="w-full min-w-[860px] text-left text-sm">
                 <thead className="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-950">
                   <tr>
                     <th className="px-4 py-3 font-medium">ইউজারনেম</th>
                     <th className="px-4 py-3 font-medium">অবস্থা</th>
-                    <th className="px-4 py-3 font-medium">কাস্টম ডোমেন</th>
-                    <th className="px-4 py-3 font-medium">যোগদান</th>
+                    <th className="px-4 py-3 font-medium">ডোমেন / Outlook</th>
+                    <th className="px-4 py-3 font-medium">অ্যাক্টিভেশন চালু</th>
+                    <th className="px-4 py-3 font-medium">মেয়াদ ও দ্রুত অ্যাকশন</th>
                     <th className="px-4 py-3 text-right font-medium">অ্যাকশন</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {filteredUsers.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="px-4 py-8 text-center text-sm text-slate-500">
+                      <td colSpan={6} className="px-4 py-8 text-center text-sm text-slate-500">
                         কোনো ইউজার পাওয়া যায়নি।
                       </td>
                     </tr>
@@ -643,7 +997,12 @@ export function AdminPanel() {
                               }`}
                               title={u.online ? 'অনলাইনে আছেন' : 'অফলাইন'}
                             />
-                            <span className="font-mono-addr font-medium">{u.username}</span>
+                            <div>
+                              <span className="font-mono-addr font-medium">{u.username}</span>
+                              <p className="font-mono-addr text-[11px] text-slate-500">
+                                যোগদান {new Date(u.createdAt).toLocaleDateString('en-GB')}
+                              </p>
+                            </div>
                           </div>
                         </td>
                         <td className="px-4 py-3 text-xs">
@@ -654,10 +1013,94 @@ export function AdminPanel() {
                           )}
                         </td>
                         <td className="font-mono-addr px-4 py-3 text-xs text-slate-600 dark:text-slate-400">
-                          {u.domainCount} টি
+                          {u.domainCount} ডোমেন · {u.outlookCount} Outlook
                         </td>
-                        <td className="font-mono-addr px-4 py-3 text-xs text-slate-500">
-                          {new Date(u.createdAt).toLocaleDateString('en-GB')}
+                        <td className="px-4 py-3">
+                          <div className="flex items-center gap-2">
+                            <Switch
+                              checked={u.activationRequired}
+                              label={`${u.username} অ্যাক্টিভেশন বাধ্যতামূলক`}
+                              onClick={() =>
+                                void handleUserActivationUpdate(
+                                  u.id,
+                                  {activationRequired: !u.activationRequired},
+                                  `${u.username}: অ্যাক্টিভেশন ${!u.activationRequired ? 'চালু' : 'বন্ধ'} করা হয়েছে।`,
+                                )
+                              }
+                            />
+                            <span className="text-[11px] text-slate-500">
+                              {u.activationRequired ? 'চালু' : 'বন্ধ'}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="space-y-1.5">
+                            <p
+                              className={`font-mono-addr text-xs font-medium ${
+                                u.isActivated
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              {formatValidityRemaining(u.activatedUntil)}
+                            </p>
+                            <div className="flex flex-wrap items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleUserActivationUpdate(
+                                    u.id,
+                                    {extendDays: 7},
+                                    `${u.username} এর মেয়াদ +৭ দিন বাড়ানো হয়েছে।`,
+                                  )
+                                }
+                                className="rounded border border-slate-200 px-1.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                              >
+                                +৭দ
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleUserActivationUpdate(
+                                    u.id,
+                                    {extendDays: 30},
+                                    `${u.username} এর মেয়াদ +৩০ দিন বাড়ানো হয়েছে।`,
+                                  )
+                                }
+                                className="rounded border border-slate-200 px-1.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                              >
+                                +৩০দ
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleUserActivationUpdate(
+                                    u.id,
+                                    {lifetime: true},
+                                    `${u.username} কে লাইফটাইম অ্যাক্টিভেশন দেওয়া হয়েছে।`,
+                                  )
+                                }
+                                className="rounded border border-slate-200 px-1.5 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                              >
+                                লাইফটাইম
+                              </button>
+                              {u.activatedUntil !== null && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleUserActivationUpdate(
+                                      u.id,
+                                      {clearActivation: true},
+                                      `${u.username} এর অ্যাক্টিভেশন রিসেট করা হয়েছে।`,
+                                    )
+                                  }
+                                  className="rounded border border-red-200 px-1.5 py-0.5 text-[11px] font-medium text-red-600 hover:bg-red-50 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
+                                >
+                                  রিসেট
+                                </button>
+                              )}
+                            </div>
+                          </div>
                         </td>
                         <td className="px-4 py-3 text-right">
                           <div className="inline-flex items-center gap-2">
@@ -695,6 +1138,704 @@ export function AdminPanel() {
           </div>
         )}
 
+        {tab === 'outlook' && (
+          <div className="mt-6 space-y-6">
+            <form
+              onSubmit={handleAddOutlookAccounts}
+              className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <Mail className="mt-0.5 h-5 w-5 shrink-0 text-blue-700 dark:text-blue-400" />
+                  <div>
+                    <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Outmail / Outlook বাল্ক আপলোড (সব ফরম্যাট সাপোর্টেড)
+                    </h2>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                      <span className="font-mono-addr">XLSX XLS ODS TSV CSV JSON | : :: ; , Tab ---- Space</span> — Google Sheet / Excel ফাইল আপলোড বা সরাসরি কপি-পেস্ট করুন। যেকোনো অর্ডারে দিলেই অটোমেটিক শনাক্ত হয় এবং পাসওয়ার্ড ব্রাউজারেই বাদ পড়ে।
+                    </p>
+                  </div>
+                </div>
+                <div>
+                  <input
+                    ref={adminOutlookFileRef}
+                    type="file"
+                    accept={OUTLOOK_UPLOAD_ACCEPT}
+                    onChange={handleAdminOutlookFileChange}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => adminOutlookFileRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    ফাইল আপলোড (.xlsx/.csv/.txt/.json)
+                  </button>
+                </div>
+              </div>
+
+              <textarea
+                rows={5}
+                required
+                spellCheck={false}
+                value={outlookBulkText}
+                onChange={(e) => setOutlookBulkText(e.target.value)}
+                placeholder={'যেকোনো ফরম্যাটে পেস্ট বা Excel / Google Sheet (.xlsx, .xls, .ods, .csv, .tsv) আপলোড করুন:\nuser1@outlook.com|M.C501_...|xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx\nuser2@hotmail.com:password:client_id:refresh_token\nuser3@live.com----password----token----client_id  অথবা  Google Sheet থেকে কপি-পেস্ট / JSON'}
+                className="font-mono-addr w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+
+              {adminOutlookPreview && (
+                <p className="text-xs text-slate-600 dark:text-slate-400">
+                  শনাক্ত হয়েছে:{' '}
+                  <span className="font-mono-addr font-semibold text-emerald-700 dark:text-emerald-400">
+                    {adminOutlookPreview.entries.length} টি অ্যাকাউন্ট
+                  </span>
+                  {adminOutlookPreview.duplicateCount > 0 && (
+                    <span> · ডুপ্লিকেট {adminOutlookPreview.duplicateCount}</span>
+                  )}
+                  {adminOutlookPreview.invalidLines.length > 0 && (
+                    <span className="text-amber-700 dark:text-amber-400">
+                      {' '}
+                      · অসম্পূর্ণ লাইন {adminOutlookPreview.invalidLines.length}
+                    </span>
+                  )}
+                </p>
+              )}
+
+              <div className="space-y-3">
+                <div>
+                  <p className="mb-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
+                    কে এই Outlook অ্যাকাউন্টগুলো দেখতে পাবে?
+                  </p>
+                  <div className="inline-flex flex-wrap gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+                    {(
+                      [
+                        {id: 'all', label: 'সকল ইউজার'},
+                        {id: 'selected', label: 'নির্দিষ্ট ইউজার'},
+                        {id: 'admin', label: 'শুধু অ্যাডমিন'},
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setOutlookVisibility(opt.id)}
+                        className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                          outlookVisibility === opt.id
+                            ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {outlookVisibility === 'selected' && (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950">
+                    <p className="mb-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                      অনুমোদিত ইউজার নির্বাচন করুন ({outlookAssignedIds.length} জন নির্বাচিত)
+                    </p>
+                    {overview.users.length === 0 ? (
+                      <p className="text-xs text-slate-500">এখনো কোনো রেজিস্টার্ড ইউজার নেই।</p>
+                    ) : (
+                      <div className="grid max-h-40 grid-cols-2 gap-1.5 overflow-y-auto sm:grid-cols-3 md:grid-cols-4">
+                        {overview.users.map((u) => {
+                          const checked = outlookAssignedIds.includes(u.id);
+                          return (
+                            <label
+                              key={u.id}
+                              className={`flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors ${
+                                checked
+                                  ? 'border-blue-600 bg-blue-50 text-blue-800 dark:border-blue-500 dark:bg-blue-950/60 dark:text-blue-200'
+                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() =>
+                                  setOutlookAssignedIds((prev) =>
+                                    prev.includes(u.id)
+                                      ? prev.filter((id) => id !== u.id)
+                                      : [...prev, u.id],
+                                  )
+                                }
+                                className="h-3.5 w-3.5 accent-blue-600"
+                              />
+                              <span className="font-mono-addr truncate">{u.username}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+                    <input
+                      type="checkbox"
+                      checked={outlookSkipVerify}
+                      onChange={(e) => setOutlookSkipVerify(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-blue-600"
+                    />
+                    লাইভ ভেরিফিকেশন ছাড়াই দ্রুত সংরক্ষণ করুন
+                  </label>
+                  <button
+                    type="submit"
+                    disabled={outlookBusy || !outlookBulkText.trim()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+                  >
+                    <Plus className="h-4 w-4" />
+                    {outlookBusy && outlookProgress
+                      ? `আপলোড হচ্ছে... ${outlookProgress.done}/${outlookProgress.total}`
+                      : 'বাল্ক আপলোড করুন'}
+                  </button>
+                </div>
+              </div>
+
+              {outlookReport && (
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-950">
+                  <p className="font-medium text-emerald-700 dark:text-emerald-400">
+                    সফলভাবে যুক্ত: {outlookReport.added.length} টি
+                  </p>
+                  {outlookReport.failed.length > 0 && (
+                    <ul className="mt-1.5 space-y-0.5 text-red-600 dark:text-red-400">
+                      {outlookReport.failed.map((f, idx) => (
+                        <li key={`${f.email}-${idx}`}>
+                          <span className="font-mono-addr">{f.email}</span> — {f.error}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </form>
+
+            <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  সংরক্ষিত Outlook অ্যাকাউন্ট ({overview.outlookAccounts.length})
+                </h2>
+                <span className="text-xs text-slate-500">মুছে না ফেলা পর্যন্ত স্থায়ীভাবে থাকে</span>
+              </div>
+
+              {overview.outlookAccounts.length === 0 ? (
+                <p className="py-8 text-center text-xs text-slate-500">
+                  এখনো কোনো Outlook অ্যাকাউন্ট সংরক্ষিত নেই।
+                </p>
+              ) : (
+                <ul className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {overview.outlookAccounts.map((acc) => {
+                    const isEditing = editingOutlookId === acc.id;
+                    const assignedNames = acc.assignedUserIds
+                      .map((uid) => overview.users.find((u) => u.id === uid)?.username ?? uid.slice(0, 6))
+                      .join(', ');
+                    return (
+                      <li key={acc.id} className="py-3.5">
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="font-mono-addr text-sm font-semibold text-slate-900 dark:text-slate-100">
+                              {acc.email}
+                            </p>
+                            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                              {acc.isAdminManaged ? 'অ্যাডমিন প্রদত্ত' : `মালিক: ${acc.ownerUsername}`}
+                              {acc.mode ? ` · ${acc.mode.toUpperCase()}` : ''}
+                              {' · '}
+                              <span className="font-medium text-slate-700 dark:text-slate-300">
+                                {VISIBILITY_LABELS[acc.visibility]}
+                              </span>
+                              {acc.visibility === 'selected' && ` (${acc.assignedUserIds.length} জন)`}
+                            </p>
+                            {acc.visibility === 'selected' && assignedNames && (
+                              <p className="font-mono-addr mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                                অনুমোদিত: {assignedNames}
+                              </p>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                isEditing ? setEditingOutlookId(null) : startEditOutlook(acc)
+                              }
+                              className="rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                            >
+                              {isEditing ? 'বাতিল' : 'অ্যাক্সেস পরিবর্তন'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteOutlook(acc.id, acc.email)}
+                              aria-label={`${acc.email} মুছুন`}
+                              className="flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {isEditing && (
+                          <div className="mt-3 space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950">
+                            <div className="inline-flex flex-wrap gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800">
+                              {(
+                                [
+                                  {id: 'all', label: 'সকল ইউজার'},
+                                  {id: 'selected', label: 'নির্দিষ্ট ইউজার'},
+                                  {id: 'admin', label: 'শুধু অ্যাডমিন'},
+                                ] as const
+                              ).map((opt) => (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() => setEditOutlookVis(opt.id)}
+                                  className={`rounded-md px-2.5 py-1 text-xs font-medium ${
+                                    editOutlookVis === opt.id
+                                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                                      : 'text-slate-600 dark:text-slate-400'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+
+                            {editOutlookVis === 'selected' && (
+                              <div className="grid max-h-36 grid-cols-2 gap-1.5 overflow-y-auto sm:grid-cols-3 md:grid-cols-4">
+                                {overview.users.map((u) => {
+                                  const checked = editOutlookUsers.includes(u.id);
+                                  return (
+                                    <label
+                                      key={u.id}
+                                      className={`flex cursor-pointer items-center gap-1.5 rounded border px-2 py-1 text-xs ${
+                                        checked
+                                          ? 'border-blue-600 bg-blue-50 text-blue-800 dark:border-blue-500 dark:bg-blue-950/60 dark:text-blue-200'
+                                          : 'border-slate-200 bg-white text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                                      }`}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() =>
+                                          setEditOutlookUsers((prev) =>
+                                            prev.includes(u.id)
+                                              ? prev.filter((id) => id !== u.id)
+                                              : [...prev, u.id],
+                                          )
+                                        }
+                                        className="h-3.5 w-3.5 accent-blue-600"
+                                      />
+                                      <span className="font-mono-addr truncate">{u.username}</span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                onClick={() => void handleSaveOutlookAccess(acc.id)}
+                                className="rounded-lg bg-blue-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-800"
+                              >
+                                সংরক্ষণ করুন
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </section>
+          </div>
+        )}
+
+        {tab === 'activation' && (
+          <div className="mt-6 space-y-6">
+            {/* Master activation switches */}
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div className="flex items-start justify-between gap-4 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+                <div>
+                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    অ্যাক্টিভেশন কি সিস্টেম ({overview.settings.enableActivationKeys ? 'চালু' : 'বন্ধ'})
+                  </p>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    চালু করলে ইউজারদের হেডারে আলাদা অ্যাক্টিভেশন কি অপশন দেখাবে। বন্ধ থাকলে লুকানো থাকবে।
+                  </p>
+                </div>
+                <Switch
+                  checked={overview.settings.enableActivationKeys}
+                  disabled={togglingKey === 'enableActivationKeys'}
+                  label="অ্যাক্টিভেশন কি সিস্টেম"
+                  onClick={() =>
+                    void handleToggleFeature('enableActivationKeys', 'অ্যাক্টিভেশন কি সিস্টেম')
+                  }
+                />
+              </div>
+
+              <div className="flex items-start justify-between gap-4 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+                <div>
+                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    সবার জন্য বাধ্যতামূলক ({overview.settings.requireActivationGlobally ? 'চালু' : 'বন্ধ'})
+                  </p>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    বন্ধ থাকলে ইউজার ট্যাবে নির্দিষ্ট ইউজারের জন্য আলাদাভাবে চালু বা বন্ধ করতে পারবেন।
+                  </p>
+                </div>
+                <Switch
+                  checked={overview.settings.requireActivationGlobally}
+                  disabled={togglingKey === 'requireActivationGlobally'}
+                  label="সবার জন্য অ্যাক্টিভেশন বাধ্যতামূলক"
+                  onClick={() =>
+                    void handleToggleFeature(
+                      'requireActivationGlobally',
+                      'সবার জন্য অ্যাক্টিভেশন বাধ্যতামূলক',
+                    )
+                  }
+                />
+              </div>
+            </div>
+
+            {/* Key generator form */}
+            <form
+              onSubmit={handleCreateActivationKeys}
+              className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
+            >
+              <div className="flex items-start gap-2.5">
+                <KeyRound className="mt-0.5 h-5 w-5 shrink-0 text-blue-700 dark:text-blue-400" />
+                <div>
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    নতুন অ্যাক্টিভেশন কি তৈরি করুন
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    মেয়াদ (১ দিন থেকে লাইফটাইম), সর্বোচ্চ ব্যবহার, নির্দিষ্ট ইউজার এবং কি-এর শেষ তারিখ সেট করুন।
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <label htmlFor="key-count" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    সংখ্যা (১–৫০)
+                  </label>
+                  <input
+                    id="key-count"
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={keyCount}
+                    onChange={(e) => setKeyCount(e.target.value)}
+                    className="font-mono-addr mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="key-prefix" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    প্রিফিক্স
+                  </label>
+                  <input
+                    id="key-prefix"
+                    type="text"
+                    maxLength={12}
+                    value={keyPrefix}
+                    onChange={(e) => setKeyPrefix(e.target.value.toUpperCase())}
+                    className="font-mono-addr mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm uppercase dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="key-max-uses" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    সর্বোচ্চ ব্যবহার (০ = সীমাহীন)
+                  </label>
+                  <input
+                    id="key-max-uses"
+                    type="number"
+                    min={0}
+                    value={keyMaxUses}
+                    onChange={(e) => setKeyMaxUses(e.target.value)}
+                    className="font-mono-addr mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="key-assigned-user" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    নির্দিষ্ট ইউজার (ঐচ্ছিক)
+                  </label>
+                  <select
+                    id="key-assigned-user"
+                    value={keyAssignedUserId}
+                    onChange={(e) => setKeyAssignedUserId(e.target.value)}
+                    className="mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-2.5 text-sm dark:border-slate-700 dark:bg-slate-950"
+                  >
+                    <option value="">সকল ইউজারের জন্য</option>
+                    {overview.users.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.username}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <p className="mb-1.5 text-xs font-medium text-slate-700 dark:text-slate-300">
+                  অ্যাক্টিভেশনের মেয়াদ (দিন, ০ = লাইফটাইম)
+                </p>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {DURATION_PRESETS.map((p) => {
+                    const active = keyDurationDays === String(p.days);
+                    return (
+                      <button
+                        key={p.days}
+                        type="button"
+                        onClick={() => setKeyDurationDays(String(p.days))}
+                        className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                          active
+                            ? 'border-blue-600 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-950/60 dark:text-blue-300'
+                            : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-400'
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    );
+                  })}
+                  <input
+                    type="number"
+                    min={0}
+                    max={3650}
+                    aria-label="কাস্টম দিন"
+                    value={keyDurationDays}
+                    onChange={(e) => setKeyDurationDays(e.target.value)}
+                    className="font-mono-addr h-7 w-20 rounded-md border border-slate-300 bg-white px-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                {Number.parseInt(keyCount, 10) === 1 && (
+                  <div>
+                    <label htmlFor="key-custom-code" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      কাস্টম কোড (ঐচ্ছিক)
+                    </label>
+                    <input
+                      id="key-custom-code"
+                      type="text"
+                      value={keyCustomCode}
+                      onChange={(e) => setKeyCustomCode(e.target.value.toUpperCase())}
+                      placeholder="BDROP-VIP-2026"
+                      className="font-mono-addr mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-3 text-xs uppercase dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </div>
+                )}
+                <div>
+                  <label htmlFor="key-expires" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    কি মেয়াদোত্তীর্ণ তারিখ (ঐচ্ছিক)
+                  </label>
+                  <input
+                    id="key-expires"
+                    type="datetime-local"
+                    value={keyExpiresAt}
+                    onChange={(e) => setKeyExpiresAt(e.target.value)}
+                    className="font-mono-addr mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-2.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="key-label" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    লেবেল (ঐচ্ছিক)
+                  </label>
+                  <input
+                    id="key-label"
+                    type="text"
+                    value={keyLabel}
+                    onChange={(e) => setKeyLabel(e.target.value)}
+                    placeholder="মাসিক প্যাকেজ"
+                    className="mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="key-note" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    নোট (ঐচ্ছিক)
+                  </label>
+                  <input
+                    id="key-note"
+                    type="text"
+                    value={keyNote}
+                    onChange={(e) => setKeyNote(e.target.value)}
+                    placeholder="কাস্টমার নাম বা রেফারেন্স"
+                    className="mt-1 h-9 w-full rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={keyBusy}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+                >
+                  <Plus className="h-4 w-4" />
+                  {keyBusy ? 'তৈরি হচ্ছে...' : 'কি তৈরি করুন'}
+                </button>
+              </div>
+
+              {lastCreatedKeys.length > 0 && (
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 dark:border-emerald-900/60 dark:bg-emerald-950/40">
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-emerald-800 dark:text-emerald-300">
+                      নতুন তৈরি কি ({lastCreatedKeys.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(lastCreatedKeys.join('\n'));
+                        showNotice('সব নতুন কি কপি করা হয়েছে।');
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-emerald-300 bg-white px-2 py-0.5 text-[11px] font-medium text-emerald-800 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300"
+                    >
+                      <Copy className="h-3 w-3" /> সব কপি
+                    </button>
+                  </div>
+                  <div className="font-mono-addr max-h-28 overflow-y-auto text-xs text-slate-900 dark:text-slate-100">
+                    {lastCreatedKeys.join('\n').split('\n').map((c) => (
+                      <div key={c} className="select-all py-0.5">
+                        {c}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </form>
+
+            {/* Keys table */}
+            <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+              <table className="w-full min-w-[780px] text-left text-sm">
+                <thead className="border-b border-slate-200 bg-slate-50 text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-950">
+                  <tr>
+                    <th className="px-4 py-3 font-medium">কোড</th>
+                    <th className="px-4 py-3 font-medium">অবস্থা</th>
+                    <th className="px-4 py-3 font-medium">মেয়াদ</th>
+                    <th className="px-4 py-3 font-medium">ব্যবহার</th>
+                    <th className="px-4 py-3 font-medium">ইউজার</th>
+                    <th className="px-4 py-3 text-right font-medium">অ্যাকশন</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {overview.activationKeys.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-8 text-center text-xs text-slate-500">
+                        এখনো কোনো অ্যাক্টিভেশন কি তৈরি করা হয়নি।
+                      </td>
+                    </tr>
+                  ) : (
+                    overview.activationKeys.map((k) => {
+                      const stateMeta = KEY_STATE_META[k.effectiveState];
+                      return (
+                        <tr key={k.id}>
+                          <td className="px-4 py-3">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono-addr font-semibold text-slate-900 dark:text-slate-100">
+                                {k.code}
+                              </span>
+                              <button
+                                type="button"
+                                aria-label={`${k.code} কপি`}
+                                onClick={() => {
+                                  void navigator.clipboard?.writeText(k.code);
+                                  showNotice(`${k.code} কপি হয়েছে।`);
+                                }}
+                                className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                              >
+                                <Copy className="h-3 w-3" />
+                              </button>
+                            </div>
+                            {(k.label || k.note) && (
+                              <p className="mt-0.5 text-[11px] text-slate-500">
+                                {[k.label, k.note].filter(Boolean).join(' · ')}
+                              </p>
+                            )}
+                          </td>
+                          <td className={`px-4 py-3 text-xs font-medium ${stateMeta.className}`}>
+                            {stateMeta.label}
+                          </td>
+                          <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-400">
+                            <p className="font-medium text-slate-900 dark:text-slate-100">
+                              {k.durationDays === 0 ? 'লাইফটাইম' : `${k.durationDays} দিন`}
+                            </p>
+                            {k.expiresAt && (
+                              <p className="font-mono-addr text-[11px] text-slate-500">
+                                শেষ: {new Date(k.expiresAt).toLocaleDateString('en-GB')}
+                              </p>
+                            )}
+                          </td>
+                          <td className="font-mono-addr px-4 py-3 text-xs text-slate-600 dark:text-slate-400">
+                            {k.usedCount} / {k.maxUses === 0 ? '∞' : k.maxUses}
+                          </td>
+                          <td className="font-mono-addr px-4 py-3 text-xs text-slate-600 dark:text-slate-400">
+                            {k.assignedUsername ?? 'সবার জন্য'}
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <div className="inline-flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleKeyStatus(k.id, k.status)}
+                                className="rounded-md border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                              >
+                                {k.status === 'active' ? 'বাতিল করুন' : 'চালু করুন'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteActivationKey(k.id, k.code)}
+                                aria-label={`${k.code} মুছুন`}
+                                className="flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Recent redemptions */}
+            <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+              <h3 className="mb-3 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                সাম্প্রতিক রিডিম লগ ({overview.activationRedemptions.length})
+              </h3>
+              {overview.activationRedemptions.length === 0 ? (
+                <p className="py-4 text-center text-xs text-slate-500">
+                  এখনো কোনো অ্যাক্টিভেশন কি ব্যবহার করা হয়নি।
+                </p>
+              ) : (
+                <ul className="divide-y divide-slate-100 text-xs dark:divide-slate-800">
+                  {overview.activationRedemptions.map((r) => (
+                    <li key={r.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                      <div>
+                        <span className="font-mono-addr font-semibold text-slate-900 dark:text-slate-100">
+                          {r.keyCode}
+                        </span>
+                        <span className="mx-2 text-slate-400">·</span>
+                        <span className="font-mono-addr text-slate-700 dark:text-slate-300">
+                          {r.username}
+                        </span>
+                      </div>
+                      <div className="font-mono-addr text-slate-500 dark:text-slate-400">
+                        {new Date(r.redeemedAt).toLocaleString('en-GB')} ·{' '}
+                        {r.validUntil === -1
+                          ? 'লাইফটাইম'
+                          : `মেয়াদ ${new Date(r.validUntil).toLocaleDateString('en-GB')}`}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          </div>
+        )}
+
         {tab === 'domains' && (
           <div className="mt-6 space-y-6">
             <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
@@ -706,22 +1847,85 @@ export function AdminPanel() {
                   </p>
                 </div>
               </div>
-              <form onSubmit={handleAddGlobalDomain} className="mt-3 flex flex-col gap-2 sm:flex-row">
-                <input
-                  type="text"
-                  required
-                  value={newDomain}
-                  onChange={(e) => setNewDomain(e.target.value)}
-                  placeholder="mail.yourdomain.com"
-                  className="font-mono-addr h-10 flex-1 rounded-lg border border-slate-300 bg-white px-3.5 text-sm dark:border-slate-700 dark:bg-slate-950"
-                />
-                <button
-                  type="submit"
-                  disabled={busy}
-                  className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg bg-blue-700 px-4 text-sm font-semibold text-white hover:bg-blue-800"
-                >
-                  <Plus className="h-4 w-4" /> গ্লোবাল যোগ করুন
-                </button>
+              <form onSubmit={handleAddGlobalDomain} className="mt-3 space-y-3">
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    type="text"
+                    required
+                    value={newDomain}
+                    onChange={(e) => setNewDomain(e.target.value)}
+                    placeholder="mail.yourdomain.com"
+                    className="font-mono-addr h-10 flex-1 rounded-lg border border-slate-300 bg-white px-3.5 text-sm dark:border-slate-700 dark:bg-slate-950"
+                  />
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg bg-blue-700 px-4 text-sm font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+                  >
+                    <Plus className="h-4 w-4" /> গ্লোবাল যোগ করুন
+                  </button>
+                </div>
+
+                <div>
+                  <button
+                    type="button"
+                    onClick={() => setDomainCfOpen((v) => !v)}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:underline dark:text-blue-400"
+                  >
+                    {domainCfOpen ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    )}
+                    স্বয়ংক্রিয় Cloudflare API সেটআপ (ঐচ্ছিক)
+                  </button>
+
+                  {domainCfOpen && (
+                    <div className="mt-2 grid grid-cols-1 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 sm:grid-cols-2 dark:border-slate-800 dark:bg-slate-950">
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        value={domainCfToken}
+                        onChange={(e) => setDomainCfToken(e.target.value)}
+                        placeholder="Cloudflare API Token (সংরক্ষিত হবে না)"
+                        className="font-mono-addr h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      />
+                      <input
+                        type="text"
+                        autoComplete="off"
+                        value={domainCfAccountId}
+                        onChange={(e) => setDomainCfAccountId(e.target.value)}
+                        placeholder="Cloudflare Account ID (ঐচ্ছিক)"
+                        className="font-mono-addr h-9 rounded-lg border border-slate-300 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      />
+                      <p className="text-[11px] text-slate-500 sm:col-span-2">
+                        API Token দিলে Zone শনাক্ত, Email Routing/MX, Worker ডিপ্লয় ও Catch-All রুল স্বয়ংক্রিয়ভাবে সেট হবে।
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {domainAutoSetup && (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-800 dark:bg-slate-950">
+                    <p className="mb-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                      Cloudflare অটো-সেটআপ রিপোর্ট
+                    </p>
+                    <ul className="space-y-1">
+                      {domainAutoSetup.steps.map((st) => (
+                        <li key={st.step} className="flex items-start gap-1.5">
+                          {st.ok ? (
+                            <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                          ) : (
+                            <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-600 dark:text-red-400" />
+                          )}
+                          <span>
+                            <strong className="font-medium">{st.label}:</strong> {st.detail}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
               </form>
 
               <ul className="mt-4 divide-y divide-slate-100 dark:divide-slate-800">
@@ -736,6 +1940,8 @@ export function AdminPanel() {
                         <span className="font-mono-addr font-semibold">{d.domain}</span>
                         <span className="ml-2 text-xs text-slate-500">
                           · {d.ownerUsername} · {d.enabled ? 'চালু' : 'বন্ধ'}
+                          {d.cfAutoStatus ? ` · ${d.cfAutoStatus}` : ''}
+                          {d.workerName ? ` · ${d.workerName}` : ''}
                         </span>
                         <p className="font-mono-addr mt-0.5 break-all text-[11px] text-slate-500">
                           Secret: {d.webhookSecret}
@@ -823,6 +2029,118 @@ export function AdminPanel() {
                 ))}
               </ul>
             </div>
+
+            {/* Temporary Cloudflare Subdomain Limit & Auto-Delete Control */}
+            <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-semibold">
+                    অটো সাবডোমেন লিমিট ও অটো-ডিলিট ({overview.subdomains.length}টি সক্রিয়)
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    ডিফল্টভাবে আনলিমিটেড (০) ও ১ ঘণ্টা (৬০ মিনিট) পর অটো ডিলিট হয়। চাইলে লিমিট বসান বা আবার আনলিমিটেড করুন।
+                  </p>
+                </div>
+                <span className="font-mono-addr text-xs font-semibold text-blue-700 dark:text-blue-400">
+                  {overview.settings.maxSubdomainsPerUser === 0
+                    ? 'বর্তমানে: আনলিমিটেড'
+                    : `বর্তমানে: সর্বোচ্চ ${overview.settings.maxSubdomainsPerUser}টি`}
+                </span>
+              </div>
+
+              <div className="mt-4 flex flex-wrap items-end gap-3">
+                <div>
+                  <label
+                    htmlFor="admin-sub-limit"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    প্রতি ইউজার লিমিট (০ = আনলিমিটেড)
+                  </label>
+                  <input
+                    id="admin-sub-limit"
+                    type="number"
+                    min={0}
+                    max={500}
+                    value={maxSubdomainsInput}
+                    onChange={(e) => setMaxSubdomainsInput(e.target.value)}
+                    className="font-mono-addr mt-1 h-9 w-32 rounded-lg border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="admin-sub-ttl"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    অটো ডিলিট সময় (মিনিট)
+                  </label>
+                  <input
+                    id="admin-sub-ttl"
+                    type="number"
+                    min={5}
+                    max={1440}
+                    value={subdomainTtlInput}
+                    onChange={(e) => setSubdomainTtlInput(e.target.value)}
+                    className="font-mono-addr mt-1 h-9 w-32 rounded-lg border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void handleSaveSubdomainPolicy(
+                      Number.parseInt(maxSubdomainsInput, 10) || 0,
+                      Number.parseInt(subdomainTtlInput, 10) || 60,
+                    )
+                  }
+                  className="h-9 rounded-lg bg-blue-700 px-4 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-60"
+                >
+                  সংরক্ষণ করুন
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setMaxSubdomainsInput('0');
+                    void handleSaveSubdomainPolicy(0, Number.parseInt(subdomainTtlInput, 10) || 60);
+                  }}
+                  className="h-9 rounded-lg border border-emerald-300 bg-emerald-50 px-3.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
+                >
+                  আনলিমিটেড করুন
+                </button>
+              </div>
+
+              <ul className="mt-4 divide-y divide-slate-100 dark:divide-slate-800">
+                {overview.subdomains.length === 0 ? (
+                  <li className="py-5 text-center text-xs text-slate-500">
+                    এখনো কোনো সক্রিয় অস্থায়ী সাবডোমেন নেই।
+                  </li>
+                ) : (
+                  overview.subdomains.map((s) => (
+                    <li
+                      key={s.id}
+                      className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-mono-addr font-semibold text-slate-900 dark:text-slate-100">
+                          {s.subdomain}
+                        </span>
+                        <span className="ml-2 text-slate-500">
+                          · {s.ownerUsername} · শেষ: {new Date(s.expiresAt).toLocaleTimeString('en-GB', {hour: '2-digit', minute: '2-digit'})}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteAdminSubdomain(s.id, s.subdomain)}
+                        aria-label={`${s.subdomain} ডিলিট করুন`}
+                        className="inline-flex items-center gap-1 rounded-md border border-red-200 px-2.5 py-1 text-[11px] font-medium text-red-600 hover:bg-red-50 dark:border-red-900/60 dark:text-red-400 dark:hover:bg-red-950/40"
+                      >
+                        <Trash2 className="h-3 w-3" /> ডিলিট
+                      </button>
+                    </li>
+                  ))
+                )}
+              </ul>
+            </div>
           </div>
         )}
 
@@ -895,6 +2213,43 @@ export function AdminPanel() {
                     onChange={(e) => setRetentionInput(e.target.value)}
                     className="mt-1 h-10 w-36 rounded-lg border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
                   />
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label
+                      htmlFor="max-subdomains-settings"
+                      className="block text-sm font-medium text-slate-700 dark:text-slate-300"
+                    >
+                      সাবডোমেন লিমিট (০ = আনলিমিটেড)
+                    </label>
+                    <input
+                      id="max-subdomains-settings"
+                      type="number"
+                      min={0}
+                      max={500}
+                      value={maxSubdomainsInput}
+                      onChange={(e) => setMaxSubdomainsInput(e.target.value)}
+                      className="mt-1 h-10 w-36 rounded-lg border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="sub-ttl-settings"
+                      className="block text-sm font-medium text-slate-700 dark:text-slate-300"
+                    >
+                      সাবডোমেন অটো-ডিলিট (মিনিট)
+                    </label>
+                    <input
+                      id="sub-ttl-settings"
+                      type="number"
+                      min={5}
+                      max={1440}
+                      value={subdomainTtlInput}
+                      onChange={(e) => setSubdomainTtlInput(e.target.value)}
+                      className="mt-1 h-10 w-36 rounded-lg border border-slate-300 bg-white px-3 text-sm dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </div>
                 </div>
 
                 {!overview.settings.envPasswordActive && (

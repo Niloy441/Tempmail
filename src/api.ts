@@ -1,8 +1,11 @@
 import type {
+  ActivationStatus,
   AdminOverview,
   AdminStatus,
   AppFeatures,
   AuthUser,
+  CloudflareAutoSetupResult,
+  CloudflareSubdomain,
   DomainOption,
   EmailDetail,
   InboxSessionInfo,
@@ -11,6 +14,40 @@ import type {
   StreamConnectionState,
   UserCustomDomain,
 } from './types.ts';
+
+const CLIENT_ID_STORAGE_KEY = 'bartadrop_client_id';
+
+export function getPersistentClientId(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const existing = window.localStorage.getItem(CLIENT_ID_STORAGE_KEY);
+    if (existing && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(existing)) {
+      return existing;
+    }
+    const created =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+            const r = (Math.random() * 16) | 0;
+            return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+          });
+    window.localStorage.setItem(CLIENT_ID_STORAGE_KEY, created);
+    return created;
+  } catch {
+    return '';
+  }
+}
+
+function buildClientHeaders(
+  extra: Record<string, string> = {},
+  userToken?: string | null,
+): Record<string, string> {
+  const headers: Record<string, string> = {Accept: 'application/json', ...extra};
+  const clientId = getPersistentClientId();
+  if (clientId) headers['X-Client-Id'] = clientId;
+  if (userToken) headers['X-User-Token'] = userToken;
+  return headers;
+}
 
 async function parseError(res: Response): Promise<string> {
   try {
@@ -33,9 +70,10 @@ export async function fetchDomains(userToken?: string | null): Promise<{
   features?: AppFeatures;
   googleDomainNotice: string;
 }> {
-  const headers: Record<string, string> = {Accept: 'application/json'};
-  if (userToken) headers['X-User-Token'] = userToken;
-  const res = await fetch('/api/domains', {headers});
+  const res = await fetch('/api/domains', {
+    headers: buildClientHeaders({}, userToken),
+    credentials: 'include',
+  });
   if (!res.ok) throw new Error(await parseError(res));
   return (await res.json()) as {
     domains: DomainOption[];
@@ -52,23 +90,20 @@ export async function createInbox(
   options?: {domain?: string; avoidDomain?: string},
   userToken?: string | null,
 ): Promise<InboxSessionInfo> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    Accept: 'application/json',
-  };
-  if (userToken) headers['X-User-Token'] = userToken;
   const res = await fetch('/api/inbox', {
     method: 'POST',
-    headers,
+    headers: buildClientHeaders({'Content-Type': 'application/json'}, userToken),
+    credentials: 'include',
     body: JSON.stringify(options ?? {}),
   });
   if (!res.ok) throw new Error(await parseError(res));
   return (await res.json()) as InboxSessionInfo;
 }
 
-export async function refreshInbox(token: string): Promise<InboxSnapshot> {
+export async function refreshInbox(token: string, userToken?: string | null): Promise<InboxSnapshot> {
   const res = await fetch('/api/inbox', {
-    headers: {Authorization: `Bearer ${token}`, Accept: 'application/json'},
+    headers: buildClientHeaders({Authorization: `Bearer ${token}`}, userToken),
+    credentials: 'include',
   });
   if (!res.ok) throw new Error(await parseError(res));
   return (await res.json()) as InboxSnapshot;
@@ -80,15 +115,13 @@ export async function updateUsername(
   domain: string,
   userToken?: string | null,
 ): Promise<InboxSnapshot> {
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
-    Accept: 'application/json',
-  };
-  if (userToken) headers['X-User-Token'] = userToken;
   const res = await fetch('/api/inbox/username', {
     method: 'POST',
-    headers,
+    headers: buildClientHeaders(
+      {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
+      userToken,
+    ),
+    credentials: 'include',
     body: JSON.stringify({username, domain}),
   });
   if (!res.ok) throw new Error(await parseError(res));
@@ -100,15 +133,13 @@ export async function updateDomain(
   domain: string,
   userToken?: string | null,
 ): Promise<InboxSnapshot> {
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
-    Accept: 'application/json',
-  };
-  if (userToken) headers['X-User-Token'] = userToken;
   const res = await fetch('/api/inbox/domain', {
     method: 'PATCH',
-    headers,
+    headers: buildClientHeaders(
+      {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
+      userToken,
+    ),
+    credentials: 'include',
     body: JSON.stringify({domain}),
   });
   if (!res.ok) throw new Error(await parseError(res));
@@ -157,16 +188,73 @@ export async function deleteInbox(token: string): Promise<void> {
 
 export async function addOutlookAccount(
   token: string,
-  payload: {email: string; refreshToken: string; clientId: string},
+  payload: {email: string; refreshToken: string; clientId: string; skipVerify?: boolean},
+  userToken?: string | null,
 ): Promise<InboxSnapshot> {
   const res = await fetch('/api/outlook/accounts', {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
+    headers: buildClientHeaders(
+      {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
+      userToken,
+    ),
+    credentials: 'include',
     body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return (await res.json()) as InboxSnapshot;
+}
+
+export async function addOutlookAccountsBulk(
+  token: string,
+  entries: Array<{email: string; refreshToken: string; clientId: string}>,
+  options?: {skipVerify?: boolean; userToken?: string | null},
+): Promise<{
+  ok: boolean;
+  added: string[];
+  failed: Array<{email: string; error: string}>;
+  snapshot: InboxSnapshot;
+}> {
+  const res = await fetch('/api/outlook/accounts/bulk', {
+    method: 'POST',
+    headers: buildClientHeaders(
+      {Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'},
+      options?.userToken,
+    ),
+    credentials: 'include',
+    body: JSON.stringify({entries, skipVerify: Boolean(options?.skipVerify)}),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    added?: string[];
+    failed?: Array<{email: string; error: string}>;
+    snapshot?: InboxSnapshot;
+    error?: string;
+  };
+  if (!res.ok) {
+    const err = new Error(data.error || `সার্ভার ত্রুটি (${res.status})`) as Error & {
+      added?: string[];
+      failed?: Array<{email: string; error: string}>;
+    };
+    err.added = data.added ?? [];
+    err.failed = data.failed ?? [];
+    throw err;
+  }
+  return {
+    ok: true,
+    added: data.added ?? [],
+    failed: data.failed ?? [],
+    snapshot: data.snapshot!,
+  };
+}
+
+export async function syncViewerOutlookAccounts(
+  token: string,
+  userToken?: string | null,
+): Promise<InboxSnapshot> {
+  const res = await fetch('/api/outlook/sync-viewer', {
+    method: 'POST',
+    headers: buildClientHeaders({Authorization: `Bearer ${token}`}, userToken),
+    credentials: 'include',
   });
   if (!res.ok) throw new Error(await parseError(res));
   return (await res.json()) as InboxSnapshot;
@@ -175,10 +263,12 @@ export async function addOutlookAccount(
 export async function selectOutlookAccount(
   token: string,
   accountId: string,
+  userToken?: string | null,
 ): Promise<InboxSnapshot> {
   const res = await fetch(`/api/outlook/accounts/${encodeURIComponent(accountId)}/select`, {
     method: 'POST',
-    headers: {Authorization: `Bearer ${token}`, Accept: 'application/json'},
+    headers: buildClientHeaders({Authorization: `Bearer ${token}`}, userToken),
+    credentials: 'include',
   });
   if (!res.ok) throw new Error(await parseError(res));
   return (await res.json()) as InboxSnapshot;
@@ -199,10 +289,12 @@ export async function rotateOutlookAlias(
 export async function removeOutlookAccount(
   token: string,
   accountId: string,
+  userToken?: string | null,
 ): Promise<InboxSnapshot> {
   const res = await fetch(`/api/outlook/accounts/${encodeURIComponent(accountId)}`, {
     method: 'DELETE',
-    headers: {Authorization: `Bearer ${token}`, Accept: 'application/json'},
+    headers: buildClientHeaders({Authorization: `Bearer ${token}`}, userToken),
+    credentials: 'include',
   });
   if (!res.ok) throw new Error(await parseError(res));
   return (await res.json()) as InboxSnapshot;
@@ -262,14 +354,28 @@ export async function removeGmailAccount(
   return (await res.json()) as InboxSnapshot;
 }
 
-// Regular username/password auth (no Gmail)
+// Regular username/password auth (persistent via SQLite session + cookie)
+export async function fetchCurrentUser(): Promise<{token: string; user: AuthUser} | null> {
+  try {
+    const res = await fetch('/api/auth/me', {
+      headers: buildClientHeaders(),
+      credentials: 'include',
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as {token: string; user: AuthUser};
+  } catch {
+    return null;
+  }
+}
+
 export async function signupUser(
   username: string,
   password: string,
 ): Promise<{token: string; user: AuthUser}> {
   const res = await fetch('/api/auth/signup', {
     method: 'POST',
-    headers: {'Content-Type': 'application/json', Accept: 'application/json'},
+    headers: buildClientHeaders({'Content-Type': 'application/json'}),
+    credentials: 'include',
     body: JSON.stringify({username, password}),
   });
   if (!res.ok) throw new Error(await parseError(res));
@@ -282,95 +388,168 @@ export async function loginUser(
 ): Promise<{token: string; user: AuthUser}> {
   const res = await fetch('/api/auth/login', {
     method: 'POST',
-    headers: {'Content-Type': 'application/json', Accept: 'application/json'},
+    headers: buildClientHeaders({'Content-Type': 'application/json'}),
+    credentials: 'include',
     body: JSON.stringify({username, password}),
   });
   if (!res.ok) throw new Error(await parseError(res));
   return (await res.json()) as {token: string; user: AuthUser};
 }
 
-export async function logoutUser(userToken: string): Promise<void> {
+export async function logoutUser(userToken?: string | null): Promise<void> {
   await fetch('/api/auth/logout', {
     method: 'POST',
-    headers: {'X-User-Token': userToken, Accept: 'application/json'},
+    headers: buildClientHeaders({}, userToken),
+    credentials: 'include',
   }).catch(() => undefined);
 }
 
-// Logged-in user Cloudflare custom domains
-export async function fetchUserDomains(userToken: string): Promise<{
-  domains: UserCustomDomain[];
-  webhookUrl: string;
+// Activation Key status & redemption
+export async function fetchActivationStatus(userToken?: string | null): Promise<ActivationStatus> {
+  const res = await fetch('/api/activation/status', {
+    headers: buildClientHeaders({}, userToken),
+    credentials: 'include',
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return (await res.json()) as ActivationStatus;
+}
+
+export async function redeemActivationKeyApi(
+  code: string,
+  userToken?: string | null,
+): Promise<{
+  ok: boolean;
+  code: string;
+  durationDays: number;
+  validUntil: number;
+  status: ActivationStatus;
 }> {
-  const res = await fetch('/api/user/domains', {
-    headers: {'X-User-Token': userToken, Accept: 'application/json'},
+  const res = await fetch('/api/activation/redeem', {
+    method: 'POST',
+    headers: buildClientHeaders({'Content-Type': 'application/json'}, userToken),
+    credentials: 'include',
+    body: JSON.stringify({code}),
   });
   if (!res.ok) throw new Error(await parseError(res));
-  return (await res.json()) as {domains: UserCustomDomain[]; webhookUrl: string};
+  return (await res.json()) as {
+    ok: boolean;
+    code: string;
+    durationDays: number;
+    validUntil: number;
+    status: ActivationStatus;
+  };
 }
 
-export async function addUserDomain(
-  userToken: string,
+// Automatic Cloudflare custom domain registration + optional one-shot API provisioning
+export async function addPublicCloudflareDomain(
   domain: string,
-): Promise<{domain: UserCustomDomain}> {
-  const res = await fetch('/api/user/domains', {
-    method: 'POST',
-    headers: {
-      'X-User-Token': userToken,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify({domain}),
-  });
-  if (!res.ok) throw new Error(await parseError(res));
-  return (await res.json()) as {domain: UserCustomDomain};
-}
-
-export async function rotateUserDomainSecret(
-  userToken: string,
-  id: string,
-): Promise<{ok: boolean; webhookSecret: string}> {
-  const res = await fetch(`/api/user/domains/${encodeURIComponent(id)}/rotate-secret`, {
-    method: 'POST',
-    headers: {'X-User-Token': userToken, Accept: 'application/json'},
-  });
-  if (!res.ok) throw new Error(await parseError(res));
-  return (await res.json()) as {ok: boolean; webhookSecret: string};
-}
-
-export async function deleteUserDomain(userToken: string, id: string): Promise<void> {
-  const res = await fetch(`/api/user/domains/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-    headers: {'X-User-Token': userToken, Accept: 'application/json'},
-  });
-  if (!res.ok) throw new Error(await parseError(res));
-}
-
-// Zero-signup Cloudflare custom domain registration
-export async function addPublicCloudflareDomain(domain: string): Promise<{
+  options?: {
+    inboxToken?: string | null;
+    userToken?: string | null;
+    cfApiToken?: string;
+    cfAccountId?: string;
+  },
+): Promise<{
   alreadyRegistered: boolean;
   domain: UserCustomDomain;
+  autoSetup: CloudflareAutoSetupResult | null;
+  workerCode: string;
+  session: InboxSnapshot | null;
 }> {
+  const extra: Record<string, string> = {'Content-Type': 'application/json'};
+  if (options?.inboxToken) extra.Authorization = `Bearer ${options.inboxToken}`;
   const res = await fetch('/api/public/domains', {
     method: 'POST',
-    headers: {'Content-Type': 'application/json', Accept: 'application/json'},
-    body: JSON.stringify({domain}),
+    headers: buildClientHeaders(extra, options?.userToken),
+    credentials: 'include',
+    body: JSON.stringify({
+      domain,
+      ...(options?.cfApiToken ? {cfApiToken: options.cfApiToken} : {}),
+      ...(options?.cfAccountId ? {cfAccountId: options.cfAccountId} : {}),
+    }),
   });
   if (!res.ok) throw new Error(await parseError(res));
-  return (await res.json()) as {alreadyRegistered: boolean; domain: UserCustomDomain};
+  return (await res.json()) as {
+    alreadyRegistered: boolean;
+    domain: UserCustomDomain;
+    autoSetup: CloudflareAutoSetupResult | null;
+    workerCode: string;
+    session: InboxSnapshot | null;
+  };
 }
 
-// Instant open inbox by pasting any domain or email address (no login required)
+// Temporary auto-expiring Cloudflare subdomains (default 1h TTL, unlimited or admin-limited)
+export async function fetchCloudflareSubdomains(userToken?: string | null): Promise<{
+  subdomains: CloudflareSubdomain[];
+  limit: number;
+  activeCount: number;
+  ttlMinutes: number;
+  parentDomains: string[];
+}> {
+  const res = await fetch('/api/cloudflare/subdomains', {
+    headers: buildClientHeaders({}, userToken),
+    credentials: 'include',
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return (await res.json()) as {
+    subdomains: CloudflareSubdomain[];
+    limit: number;
+    activeCount: number;
+    ttlMinutes: number;
+    parentDomains: string[];
+  };
+}
+
+export async function createCloudflareSubdomainApi(
+  payload: {parentDomain?: string; prefix?: string},
+  options?: {inboxToken?: string | null; userToken?: string | null},
+): Promise<{
+  subdomain: CloudflareSubdomain;
+  limit: number;
+  activeCount: number;
+  ttlMinutes: number;
+  session: InboxSnapshot | null;
+}> {
+  const extra: Record<string, string> = {'Content-Type': 'application/json'};
+  if (options?.inboxToken) extra.Authorization = `Bearer ${options.inboxToken}`;
+  const res = await fetch('/api/cloudflare/subdomains', {
+    method: 'POST',
+    headers: buildClientHeaders(extra, options?.userToken),
+    credentials: 'include',
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return (await res.json()) as {
+    subdomain: CloudflareSubdomain;
+    limit: number;
+    activeCount: number;
+    ttlMinutes: number;
+    session: InboxSnapshot | null;
+  };
+}
+
+export async function deleteCloudflareSubdomainApi(
+  id: string,
+  userToken?: string | null,
+): Promise<{ok: boolean; deletedSubdomain: string}> {
+  const res = await fetch(`/api/cloudflare/subdomains/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: buildClientHeaders({}, userToken),
+    credentials: 'include',
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return (await res.json()) as {ok: boolean; deletedSubdomain: string};
+}
+
+// Instant open inbox by pasting any domain or email address (zero login required)
 export async function openInboxByDomainOrEmail(
   token: string,
   input: string,
 ): Promise<InboxSnapshot> {
   const res = await fetch('/api/inbox/open', {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
+    headers: buildClientHeaders({Authorization: `Bearer ${token}`, 'Content-Type': 'application/json'}),
+    credentials: 'include',
     body: JSON.stringify({input}),
   });
   if (!res.ok) {
@@ -454,6 +633,28 @@ export async function adminSetUserDisabled(
   if (!res.ok) throw new Error(await parseError(res));
 }
 
+export async function adminUpdateUserActivation(
+  adminToken: string,
+  userId: string,
+  payload: {
+    activationRequired?: boolean;
+    extendDays?: number;
+    lifetime?: boolean;
+    clearActivation?: boolean;
+  },
+): Promise<void> {
+  const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}/activation`, {
+    method: 'PATCH',
+    headers: {
+      'X-Admin-Token': adminToken,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+}
+
 export async function adminDeleteUser(adminToken: string, userId: string): Promise<void> {
   const res = await fetch(`/api/admin/users/${encodeURIComponent(userId)}`, {
     method: 'DELETE',
@@ -465,7 +666,11 @@ export async function adminDeleteUser(adminToken: string, userId: string): Promi
 export async function adminAddGlobalDomain(
   adminToken: string,
   domain: string,
-): Promise<void> {
+  options?: {cfApiToken?: string; cfAccountId?: string},
+): Promise<{
+  domain: {id: string; domain: string; cfAutoStatus?: string; workerName?: string | null};
+  autoSetup: CloudflareAutoSetupResult | null;
+}> {
   const res = await fetch('/api/admin/domains', {
     method: 'POST',
     headers: {
@@ -473,9 +678,17 @@ export async function adminAddGlobalDomain(
       'Content-Type': 'application/json',
       Accept: 'application/json',
     },
-    body: JSON.stringify({domain}),
+    body: JSON.stringify({
+      domain,
+      ...(options?.cfApiToken ? {cfApiToken: options.cfApiToken} : {}),
+      ...(options?.cfAccountId ? {cfAccountId: options.cfAccountId} : {}),
+    }),
   });
   if (!res.ok) throw new Error(await parseError(res));
+  return (await res.json()) as {
+    domain: {id: string; domain: string; cfAutoStatus?: string; workerName?: string | null};
+    autoSetup: CloudflareAutoSetupResult | null;
+  };
 }
 
 export async function adminToggleDomain(
@@ -495,10 +708,7 @@ export async function adminToggleDomain(
   if (!res.ok) throw new Error(await parseError(res));
 }
 
-export async function adminRotateDomainSecret(
-  adminToken: string,
-  id: string,
-): Promise<string> {
+export async function adminRotateDomainSecret(adminToken: string, id: string): Promise<string> {
   const res = await fetch(`/api/admin/domains/${encodeURIComponent(id)}/rotate-secret`, {
     method: 'POST',
     headers: {'X-Admin-Token': adminToken, Accept: 'application/json'},
@@ -516,10 +726,125 @@ export async function adminDeleteDomain(adminToken: string, id: string): Promise
   if (!res.ok) throw new Error(await parseError(res));
 }
 
+// Admin Outlook management
+export async function adminAddOutlookAccounts(
+  adminToken: string,
+  payload: {
+    entries: Array<{email: string; refreshToken: string; clientId: string}>;
+    visibility: 'all' | 'selected' | 'admin';
+    assignedUserIds: string[];
+    skipVerify?: boolean;
+  },
+): Promise<{ok: boolean; added: string[]; failed: Array<{email: string; error: string}>}> {
+  const res = await fetch('/api/admin/outlook', {
+    method: 'POST',
+    headers: {
+      'X-Admin-Token': adminToken,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return (await res.json()) as {
+    ok: boolean;
+    added: string[];
+    failed: Array<{email: string; error: string}>;
+  };
+}
+
+export async function adminUpdateOutlookAccess(
+  adminToken: string,
+  accountId: string,
+  payload: {visibility: 'all' | 'selected' | 'admin'; assignedUserIds: string[]},
+): Promise<void> {
+  const res = await fetch(`/api/admin/outlook/${encodeURIComponent(accountId)}`, {
+    method: 'PATCH',
+    headers: {
+      'X-Admin-Token': adminToken,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+}
+
+export async function adminDeleteOutlookAccount(adminToken: string, accountId: string): Promise<void> {
+  const res = await fetch(`/api/admin/outlook/${encodeURIComponent(accountId)}`, {
+    method: 'DELETE',
+    headers: {'X-Admin-Token': adminToken, Accept: 'application/json'},
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+}
+
+// Admin Activation Keys
+export async function adminCreateActivationKeys(
+  adminToken: string,
+  payload: {
+    count: number;
+    prefix?: string;
+    customCode?: string;
+    label?: string;
+    note?: string;
+    durationDays: number;
+    maxUses: number;
+    assignedUserId?: string | null;
+    expiresAt?: string | null;
+  },
+): Promise<{ok: boolean; keys: Array<{id: string; code: string}>}> {
+  const res = await fetch('/api/admin/activation/keys', {
+    method: 'POST',
+    headers: {
+      'X-Admin-Token': adminToken,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return (await res.json()) as {ok: boolean; keys: Array<{id: string; code: string}>};
+}
+
+export async function adminSetActivationKeyStatus(
+  adminToken: string,
+  id: string,
+  status: 'active' | 'revoked',
+): Promise<void> {
+  const res = await fetch(`/api/admin/activation/keys/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: {
+      'X-Admin-Token': adminToken,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({status}),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+}
+
+export async function adminDeleteActivationKey(adminToken: string, id: string): Promise<void> {
+  const res = await fetch(`/api/admin/activation/keys/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: {'X-Admin-Token': adminToken, Accept: 'application/json'},
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+}
+
+export async function adminDeleteSubdomain(adminToken: string, id: string): Promise<void> {
+  const res = await fetch(`/api/admin/subdomains/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: {'X-Admin-Token': adminToken, Accept: 'application/json'},
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+}
+
 export async function adminUpdateSettings(
   adminToken: string,
   payload: Partial<AppFeatures> & {
     maxDomainsPerUser?: number;
+    maxSubdomainsPerUser?: number;
+    subdomainTtlMinutes?: number;
     messageRetentionHours?: number;
     disabledPublicDomains?: string[];
     newAdminPassword?: string;
